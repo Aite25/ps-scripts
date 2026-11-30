@@ -753,36 +753,93 @@ executeAction(charIDToTypeID("Mrg2"), new ActionDescriptor(), DialogModes.NO);
 
 ---
 
-## 十七、AE 侧：这个环境里哪些属性【不能碰】
+## 十七、AE 侧：图层样式与属性的实测结论（已更正）
 
-在 AE 24.6.2（中文版 + CEP 桥）上实测，有几处属性访问会**不是抛异常，而是直接把整个脚本打死**——	ry/catch 抓不住，脚本停在那一行，后面的代码一行都不执行。
+> 这一章之前的版本写错过一次：当时在一个**被崩溃污染**的 AE 会话里测，得出"`layer.opacity` 不能读、`setValue` 不能用"的错误结论。
+> 重启 AE 后重测，结论如下——**都是可以用的**，前提是会话干净、且满足各自的前提条件。
 
-### ✗ 会打死脚本（绝对不要读）
+### ✔ `layer.opacity` 可以读写
 
-| 写法 | 现象 |
+```js
+layer.opacity = 52.16;          // 写，OK
+var v = layer.opacity;          // 读，OK（干净会话里）
+// 另一条更稳的路：layer.transform.opacity.value / .setValue(v)
+```
+
+### ✔ 加图层样式：`app.executeCommand(9004)` —— 但必须先让目标合成成为 activeItem
+
+```js
+/* ✗ 错：只 openInViewer() 不确认 activeItem */
+comp.openInViewer();
+app.executeCommand(9004);      // 执行了，但 enabled 仍是 false，白做
+
+/* ✔ 对：反复确认 activeItem 就是目标合成 */
+var tries = 0;
+while (tries < 10) {
+    var act = null;
+    try { act = app.project.activeItem; } catch (e) {}
+    if (act === comp) break;
+    try { comp.openInViewer(); } catch (e2) {}
+    $.sleep(300);
+    tries++;
+}
+/* 还要只选中目标层 */
+for (var i = 1; i <= comp.numLayers; i++) comp.layer(i).selected = false;
+layer.selected = true;
+
+app.executeCommand(9004);      // 斜面和浮雕
+/* 验证：样式组的 enabled / canSetEnabled 会变成 true */
+```
+
+**实测**（19:12，临时合成 + 纯色层）：
+
+```
+openInViewer 前 activeItem = (null)
+重试 1 次后 activeItem = __active_test   是目标=true
+加之前 enabled=false  canSetEnabled=false
+executeCommand(9004) ... executed
+加之后 enabled=true   canSetEnabled=true      ← 真加上了
+```
+
+菜单命令 ID（本机实测可用）：
+
+| 效果 | ID |
 |---|---|
-| layer.opacity | 一读就崩：Object of type Error found where a Number, Array, or Property is needed |
-| layer.property("ADBE Layer Styles").property(i).value | 同上（读样式子属性的值） |
-| layer.property("ADBE Blend Mode").value | 同上 |
+| 投影 Drop Shadow | 9000 |
+| 内阴影 Inner Shadow | 9001 |
+| 内发光 Inner Glow | 9003 |
+| **斜面和浮雕 Bevel and Emboss** | **9004** |
+| 光泽 Satin | 9005 |
+| 颜色叠加 Color Overlay | 9006 |
+| 渐变叠加 Gradient Overlay | 9007 |
+| 描边 Stroke | 9008 |
 
-### ✔ 可用（实测通过）
+### ✔ 设样式参数：`setValue()` 可以，前提是样式已经 enabled
 
-| 目的 | 正确写法 |
-|---|---|
-| 读不透明度 | layer.transform.opacity.value |
-| 设不透明度 | layer.transform.opacity.setValue(52.16) |
-| 读混合模式 | ✗ **无解**（layer.blendMode 返回 undefined，属性 .value 会崩） |
-| 设混合模式 | layer.blendMode = BlendingMode.MULTIPLY —— **写不抛错**，但读不回来验证 |
-| 加图层样式 | pp.executeCommand(9004)（斜面和浮雕）/ 9006 颜色叠加 / 9007 渐变叠加 / 9008 描边 |
-| 枚举样式组 | ls.numProperties / .property(i).name / .matchName / .numProperties 都安全 |
-| **设样式参数** | ✗ setValue() 在部分子属性上同样会打死脚本，不可用 |
+```js
+/* ✗ 在 enabled=false 的样式组上 setValue —— 这才是那个 "Object of type Error ..." 的来源 */
+if (grp.enabled !== true) return;   // 先拦掉
 
-### 用法建议
+grp.property("bevelEmboss/blur").setValue(26);            // 大小
+grp.property("bevelEmboss/strengthRatio").setValue(168);  // 深度
+grp.property("bevelEmboss/softness").setValue(0);         // 柔化
+grp.property("bevelEmboss/localLightingAngle").setValue(90);      // 角度
+grp.property("bevelEmboss/localLightingAltitude").setValue(30);   // 高度
+grp.property("bevelEmboss/highlightOpacity").setValue(50);
+grp.property("bevelEmboss/shadowOpacity").setValue(25);
+grp.property("bevelEmboss/highlightColor").setValue([1, 1, 1]);
+grp.property("bevelEmboss/shadowColor").setValue([0, 0, 0]);
+```
 
-1. **要读值，别读 layer.xxx，走 layer.transform.xxx**
-2. **混合模式只能写、不能校验**——写完就当成功，让用户肉眼看
-3. **图层样式只能"加上"，参数得手动调**——脚本能保证"有这个效果"，保证不了"参数对"
+### ✗ 仍然不能用：`app.findMenuCommandId()`
 
-### 为什么会在这种地方崩
+调用它会让脚本**无声中断**（不是抛异常，`try/catch` 抓不到，之后一行都不执行）。
+所以样式命令只能**写死 ID**，不能靠菜单名查。
 
-AE 的图层样式属于异步工作队列（BEE_WorkQueue），ExtendScript 桥接层对 menu 型属性（混合模式、样式里的下拉项）的读写没有做完整封装，某些状态下直接触发宿主层错误。这与脚本逻辑无关，	ry/catch 也拦不住，只能绕开。
+### ⚠ 一个必须知道的副作用：桥命令出错会"毒化"会话
+
+用 CEP 桥（`ae-mcp-commands` 文件队列）驱动 AE 时，如果脚本中途抛错，桥开的 `app.beginUndoGroup()` 就没关——
+之后**任何写操作**都会报 `Object of type Error found where a Number, Array, or Property is needed`，
+**读操作还能用**。遇到这种情况只能重启 AE。
+
+所以：**批量跑用 AE 自己的「文件 > 脚本 > 运行脚本文件」，别用桥**；桥只适合做只读探查。

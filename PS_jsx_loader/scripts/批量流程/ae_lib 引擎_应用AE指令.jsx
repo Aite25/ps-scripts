@@ -1050,7 +1050,7 @@ function AE_listEffects(L) {
  *   （不抛错、不返回、无弹窗，报告停在那一行）。为免它拖死整轮流程，
  *   这里留一个开关；如果你只想先把"复制 + 遮罩"跑完，把 AE_TRY_FX 改成 false。
  */
-var AE_TRY_FX = false;   /* ★ 先关掉：图层样式在 AE 里会把脚本打断（见报告 18:40） */
+var AE_TRY_FX = true;    /* ★ 已恢复：实测 executeCommand(9004) 在 activeItem 正确时能生效 */
 
 /* ★★ 是否尝试「用菜单命令加真正的图层样式」★★
  * 默认【关】。原因（用户目视确认 + 报告）：
@@ -1354,7 +1354,14 @@ function AE_applyLayerStyle(comp, layer, m, report) {
 
     /* 确认活动合成 + 选中目标层，然后依次试候选 ID（第一个执行成功的就返回 true） */
     var a = AE_makeActive(comp, layer, report);
-    if (!a.selected) return false;
+    /* ★★ 关键：activeItem 不是目标合成时，执行菜单命令【完全不生效】 ★★
+       实测（19:12）：activeItem=null 时 executeCommand(9004) 执行完 canSetEnabled 仍是 false；
+       把 activeItem 切到目标合成后再执行，立刻变成 enabled=true / canSetEnabled=true。
+       所以这里必须两个条件都满足才继续，否则宁可跳过（跳过只是没样式，执行了反而白跑）。 */
+    if (!a.active || !a.selected) {
+        report.push("      ★ 无法把目标合成变成 activeItem（或目标层没选中）→ 跳过这个样式，避免无效命令");
+        return false;
+    }
     for (var k = 0; k < ids.length; k++) {
         if (AE_tryStyleCmd(comp, layer, m.prefix, ids[k].id, ids[k].how, report)) return true;
     }
