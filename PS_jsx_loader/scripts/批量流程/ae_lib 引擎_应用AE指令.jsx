@@ -2113,41 +2113,35 @@ function AE_Apply(data, f) {
                 if (nl) {
                     nCopy++; madeNames.push(origName); madeLayers.push(nl);
 
-                    /* ★★★ 套上原层的不透明度 ★★★
-                     *   以前引擎里【根本没有】设 opacity 的代码，
-                     *   所以 PS 里 52% 的剪贴层到 AE 里变成 100%，画面就差很多。
-                     *   JSON 的每个 copy 都带 sourceOpacity（0-100）。 */
+                    /* ★★★ 还原不透明度：只能走 transform.opacity ★★★
+                     *   实测（AE 24.6.2，本工程）：
+                     *     · layer.opacity     → 一读就【硬崩】脚本，报
+                     *       "Object of type Error found where a Number, Array, or Property is needed"
+                     *     · layer.blendMode   → undefined
+                     *     · transform.opacity → 正常，setValue(v) 可写（实测 100 -> 52）
+                     *   所以只碰 transform.opacity，绝不读 layer.opacity。 */
                     var __op = (one.sourceOpacity === undefined || one.sourceOpacity === null)
                                ? null : Number(one.sourceOpacity);
                     if (__op !== null && !isNaN(__op) && __op >= 0 && __op <= 100) {
                         try {
-                            nl.opacity = __op;
-                            var __opBack = nl.opacity;
-                            report.push("    ✔ 不透明度 = " + (Math.round(__opBack * 10) / 10) + "（" + origName + "）" +
-                                        (Math.abs(__opBack - __op) < 0.5 ? "" : "　★ 回读对不上：" + __op));
+                            var __opProp = nl.transform.opacity;
+                            __opProp.setValue(__op);
+                            var __opBack = __opProp.value;
+                            report.push("    ✔ 不透明度 = " + (Math.round(__opBack * 10) / 10) +
+                                        (Math.abs(__opBack - __op) < 0.5 ? "" : "（★ 回读 " + __op + " 对不上）") +
+                                        "（" + origName + "）");
                         } catch (eOp) {
                             report.push("    ⚠ 设不透明度失败（" + origName + "）：" + eOp);
                         }
                     }
 
-                    /* ★★★ 套上原层的混合模式 ★★★
-                     *   JSON 里是字符串 "BlendMode.MULTIPLY"，AE 要的是枚举 BlendingMode.MULTIPLY。
-                     *   同样：以前完全没处理，所以 MULTIPLY 全丢了。 */
-                    var __bmStr = "" + (one.sourceBlendMode || "");
-                    if (__bmStr) {
-                        var __bmShort = __bmStr.replace(/^BlendMode\./, "");
-                        var __bmVal = null;
-                        try { __bmVal = BlendingMode[__bmShort]; } catch (eBm0) { __bmVal = null; }
-                        if (__bmVal === null || __bmVal === undefined) {
-                            report.push("    ⚠ 认不出混合模式「" + __bmStr + "」（" + origName + "），保持默认");
-                        } else if (__bmShort !== "NORMAL") {
-                            try {
-                                nl.blendMode = __bmVal;
-                                report.push("    ✔ 混合模式 = " + __bmShort + "（" + origName + "）");
-                            } catch (eBm1) {
-                                report.push("    ⚠ 设混合模式失败（" + origName + "）：" + eBm1);
-                            }
-                        }
+                    /* ★ 混合模式：本环境 layer.blendMode 是 undefined、
+                       ADBE Blend Mode 的 .value 一读就硬崩，所以【不碰】，
+                       只在报告里记一笔，让用户手动设。 */
+                    var __bmShort = ("" + (one.sourceBlendMode || "")).replace(/^BlendMode[.]/, "");
+                    if (__bmShort && __bmShort !== "NORMAL") {
+                        report.push("    · 混合模式 " + __bmShort + " 未自动还原（AE 该属性在此环境不可读；" +
+                                    "请手动设：「" + origName + "」）");
                     }
                 } else nSkip++;
             }
