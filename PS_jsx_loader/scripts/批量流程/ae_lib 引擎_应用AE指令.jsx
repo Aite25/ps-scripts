@@ -101,32 +101,22 @@ function AE_rptTouch(path) {
 function AE_rptOpen(jsonFile) {
     var base = jsonFile ? ("" + jsonFile.name).replace(/\.json$/i, "") : "ae08";
     AE_RPT.stamp = AE_rptStamp();
-    /* ★ 主报告：默认放【桌面】，文件名带时间戳 —— 最好找，且不可能被预先占用。
-       桌面拿不到就退回 %TEMP%。
-       ★★ 静默模式（$.global.AE_HANDOFF_QUIET = true，批量脚本 ae 09 会设）：
-          主报告改放 %TEMP%，避免批量处理几十个文件时把桌面堆满。 */
-    var __quiet = false;
-    try { __quiet = !!$.global.AE_HANDOFF_QUIET; } catch (eQ) {}
+    /* ★ 报告一律写在【JSON 同目录】，和 _ae.json 放一起 —— 不再写桌面。
+       文件名固定（同名覆盖），所以同一个 PSD 反复跑只会有最新一份。
+       JSON 目录拿不到才退回 %TEMP%。 */
     var __dir = "";
-    if (__quiet) {
-        try { __dir = Folder.temp.fsName; } catch (eQ2) { __dir = ""; }
-    } else {
-        try { __dir = Folder.desktop.fsName; } catch (eD) { __dir = ""; }
-    }
-    if (!__dir) { try { __dir = Folder.temp.fsName; } catch (eT) { __dir = ""; } }
-    AE_RPT.path = __dir + "/ae08报告_" + base + "_" + AE_RPT.stamp + ".txt";
-    /* 次报告：JSON 旁边（方便查看；被占用也不影响主报告） */
-    var __dir2 = (jsonFile && jsonFile.parent) ? jsonFile.parent.fsName : Folder.temp.fsName;
-    AE_RPT.path2 = __dir2 + "/" + base + "_ae08报告.txt";
+    if (jsonFile && jsonFile.parent) { try { __dir = jsonFile.parent.fsName; } catch (eD0) { __dir = ""; } }
+    if (!__dir) { try { __dir = Folder.temp.fsName; } catch (eD1) { __dir = ""; } }
+    AE_RPT.path = __dir + "/" + base + "_ae08报告.txt";
+    /* 不再写第二份（以前桌面一份 + JSON 旁一份，重复且要找两处） */
+    AE_RPT.path2 = "";
 
     var ok1 = AE_rptTouch(AE_RPT.path);
-    var ok2 = AE_rptTouch(AE_RPT.path2);
 
     AE_rptWrite("===== ae 08 应用AE指令JSON 报告 =====");
     AE_rptWrite("时间：" + (new Date()).toString());
     AE_rptWrite("JSON：" + (jsonFile ? jsonFile.fsName : "?"));
-    AE_rptWrite("主报告：" + AE_RPT.path + (ok1 ? "" : "　★ 建文件失败"));
-    AE_rptWrite("次报告：" + AE_RPT.path2 + (ok2 ? "" : "　★ 建文件失败（不影响主报告）"));
+    AE_rptWrite("报告：" + AE_RPT.path + (ok1 ? "" : "　★ 建文件失败"));
     AE_rptWrite("");
 }
 
@@ -463,37 +453,23 @@ function AE_resolveCompByChain(chain, report, requireLayerName) {
     var logs = [];
     if (!chain || chain.length === 0) { logs.push("    （containerChain 为空，无法按结构定位）"); return { comp: null, logs: logs }; }
 
-    /* ---- 找主合成 ---- */
-    var boxName = "__AE_jsonCopies";
-    var copiesBox = AE_findItemByName(boxName);
-    var mainComp = null;
-    if (copiesBox) {
-        (function rec(folder) {
-            for (var i = 1; i <= folder.numItems && !mainComp; i++) {
-                var it = folder.item(i);
-                if (it instanceof CompItem) {
-                    for (var k = 1; k <= it.numLayers; k++) {
-                        var L = null; try { L = it.layer(k); } catch (e1) { continue; }
-                        try { if (L && L.source === copiesBox) { mainComp = it; return; } } catch (e2) {}
-                    }
-                } else if (it instanceof FolderItem) { rec(it); if (mainComp) return; }
-            }
-        })(app.project.rootFolder);
+    /* ---- 找根合成（引用 __AE_结构 / __AE_jsonCopies 的那个）---- */
+    var mainComp = AE_findRootComp();
+    if (!mainComp) { logs.push("    ★ 找不到根合成"); return { comp: null, logs: logs }; }
+    logs.push("    根合成 = 「" + mainComp.name + "」（" + mainComp.numLayers + " 层）");
+
+    /* ★★★ 跳过 chain 的第一段：它通常是"文档名"，而根合成就是那个文档合成 ★★★
+       实测：chain = ["埃塔-精一", "星星"]，根合成 = 「埃塔-精一_已处理」，
+       但合成里并没有一层"源是叫『埃塔-精一』的合成"—— 所以第一步就断，永远走不通。
+       判定：根合成名字和 chain[0] 互为前缀，就认为这一段指的是根合成本身。 */
+    if (chain.length > 1) {
+        var __c0 = "" + chain[0];
+        var __mn = "" + mainComp.name;
+        if (__mn === __c0 || __mn.indexOf(__c0) === 0 || __c0.indexOf(__mn) === 0) {
+            logs.push("    （chain 第一段「" + __c0 + "」＝根合成本身，跳过）");
+            chain = chain.slice(1);
+        }
     }
-    if (!mainComp) {
-        var best = null, bestN = -1;
-        (function rec2(folder) {
-            for (var i = 1; i <= folder.numItems; i++) {
-                var it = folder.item(i);
-                if (it instanceof CompItem) {
-                    if (it.numLayers > bestN) { bestN = it.numLayers; best = it; }
-                } else if (it instanceof FolderItem) rec2(it);
-            }
-        })(app.project.rootFolder);
-        if (best) { mainComp = best; logs.push("    （没找到引用 __AE_jsonCopies 的合成，改用图层最多的合成当主合成）"); }
-    }
-    if (!mainComp) { logs.push("    ★ 找不到主合成"); return { comp: null, logs: logs }; }
-    logs.push("    主合成 = 「" + mainComp.name + "」（" + mainComp.numLayers + " 层）");
 
     /* ---- 带回溯的搜索 ---- */
     /* ★★ 访问次数上限：防止在"重名合成很多"的工程里回溯组合爆炸 ★★
@@ -824,39 +800,63 @@ var AE_FX_MAP = [
     /* scale 不是效果（是图层样式的整体缩放），不映射，会进"已忽略"列表 */
 ];
 
-/* ★★ 找"主合成"（AE 导入 PSD 后那个总合成）★★
- * 优先：引用 __AE_jsonCopies 的那个合成；否则：图层数最多的合成。
- * 用途：定位文件夹样式时，从主合成往下走，这样【不会误进镜像树】。 */
+/* ★★★ 找【PSD 导入出来的根合成】★★★
+ *
+ * 以前的做法：先找引用 __AE_jsonCopies 的合成，否则用"图层最多"的合成。
+ * 两个都不行：
+ *   ① ps 07 收尾会把 __AE_jsonCopies 删掉（副本搬进 __AE_结构 后它就空了），
+ *      所以这个中转文件夹在导入 AE 的过程中【根本不存在】；
+ *   ② "图层最多"会选中某个子合成（实测选中了「背景」33 层），
+ *      从它往下走当然找不到目标 —— 于是 21 项全部"定位目标合成失败"。
+ *
+ * 现在按这个顺序找：
+ *   1. 引用 __AE_jsonCopies 的合成（老版本 ps 07 可能留下它）
+ *   2. 引用 __AE_结构 的合成   ← 这个最可靠：ps 07 一定会建镜像根
+ *   3. 图层最多的合成（最后的兜底，只在前面都找不到时用）
+ *
+ * 命中多个时取图层最多的那个（根合成通常层数最多）。 */
+function AE_findRootComp() {
+    var ANCHORS = ["__AE_jsonCopies", "__AE_结构"];
+    var best = null, bestN = -1;
+    var byAnchor = null, byAnchorN = -1;
+
+    (function rec(folder) {
+        for (var i = 1; i <= folder.numItems; i++) {
+            var it = null;
+            try { it = folder.item(i); } catch (eIt) { continue; }
+            if (!it) continue;
+
+            if (it instanceof FolderItem) { rec(it); continue; }
+            if (!(it instanceof CompItem)) continue;
+
+            var nL = 0;
+            try { nL = it.numLayers; } catch (eNL) { nL = 0; }
+            if (nL > bestN) { bestN = nL; best = it; }
+
+            /* 这一层里有没有引用镜像根 / 副本中转的图层 */
+            var hit = false;
+            for (var k = 1; k <= nL && !hit; k++) {
+                var L = null, s = null;
+                try { L = it.layer(k); } catch (eL) { continue; }
+                try { s = L ? L.source : null; } catch (eS) { s = null; }
+                if (!s) continue;
+                var sname = "";
+                try { sname = "" + s.name; } catch (eSN) { sname = ""; }
+                for (var a = 0; a < ANCHORS.length; a++) {
+                    if (sname === ANCHORS[a]) { hit = true; break; }
+                }
+            }
+            if (hit && nL > byAnchorN) { byAnchorN = nL; byAnchor = it; }
+        }
+    })(app.project.rootFolder);
+
+    if (byAnchor) return byAnchor;
+    return best;
+}
+
+/* 兼容旧调用点：主合成就是根合成 */
 function AE_findMainComp() {
-    var boxName = "__AE_jsonCopies";
-    var box = AE_findItemByName(boxName);
-    var main = null;
-    if (box) {
-        (function rec(folder) {
-            for (var i = 1; i <= folder.numItems && !main; i++) {
-                var it = folder.item(i);
-                if (it instanceof CompItem) {
-                    for (var k = 1; k <= it.numLayers; k++) {
-                        var L = null; try { L = it.layer(k); } catch (e1) { continue; }
-                        try { if (L && L.source === box) { main = it; return; } } catch (e2) {}
-                    }
-                } else if (it instanceof FolderItem) { rec(it); if (main) return; }
-            }
-        })(app.project.rootFolder);
-    }
-    if (!main) {
-        var best = null, bestN = -1;
-        (function rec2(folder) {
-            for (var i = 1; i <= folder.numItems; i++) {
-                var it = folder.item(i);
-                if (it instanceof CompItem) {
-                    if (it.numLayers > bestN) { bestN = it.numLayers; best = it; }
-                } else if (it instanceof FolderItem) rec2(it);
-            }
-        })(app.project.rootFolder);
-        main = best;
-    }
-    return main;
+    return AE_findRootComp();
 }
 
 /* ★★ 在【主合成往下】的结构里找"代表名为 nm 的文件夹"的那一层 ★★
