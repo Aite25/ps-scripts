@@ -843,3 +843,89 @@ grp.property("bevelEmboss/shadowColor").setValue([0, 0, 0]);
 **读操作还能用**。遇到这种情况只能重启 AE。
 
 所以：**批量跑用 AE 自己的「文件 > 脚本 > 运行脚本文件」，别用桥**；桥只适合做只读探查。
+
+---
+
+## 十八、★ 那个"看不懂的报错"到底是什么
+
+`
+Error: Object of type Error found where a Number, Array, or Property is needed
+`
+
+这句话**不是** AE 图层样式坏了，也**不是**属性不可读。它是 ExtendScript **编译期解析不到某个名字**时报的错 —— 而且**连 try/catch 都抓不住**，脚本会直接停掉。
+
+### 最常踩的成因：$.evalFile 的作用域
+
+AE 里 $.evalFile() 是在**调用者的作用域**里跑的：
+
+`js
+// ✗ 这样写，库里的 var 只活成"加载它的那个函数"的局部变量
+function loadIt() { $.evalFile(File(lib)); }   // AELayerStyles 出了这个函数就没了
+loadIt();
+AELayerStyles.apply(...);   // -> "Object of type Error found where ..."
+
+// ✔ 库里必须自己挂到 $.global
+try { $.global.AELayerStyles = AELayerStyles; } catch (e) {}
+`
+
+**排查口诀**：看到这句话，先怀疑"某个名字在当前位置不存在"，不要怀疑 AE 的 API。
+
+---
+
+## 十九、AE 图层样式：能用，但有个"预热"现象
+
+### 结论：pp.executeCommand(9000~9008) 是可以用的
+
+`js
+9000 投影 / 9001 内阴影 / 9002 外发光 / 9003 内发光 / 9004 斜面和浮雕
+9005 光泽 / 9006 颜色叠加 / 9007 渐变叠加 / 9008 描边
+`
+
+前提三条：
+
+1. 目标合成是 pp.project.activeItem（openInViewer() 之后要**读回来确认**）
+2. 目标图层是该合成里**唯一选中**的层（先全部 selected=false，再单独置 true）
+3. **AE 的命令注册表已经"预热"过**
+
+### ⚠ 预热现象（2026-11-30 实测，别忽略）
+
+- 某个时刻起，executeCommand **全部无效**：空工程、新建合成、新建纯色层、10 次重试（每次隔 700ms）+ 2.5 秒初始等待，enabled 始终 alse
+- **不是**时序问题、**不是**桥的问题（直接从 AE 菜单跑脚本同样失败）、**重启 AE 也没恢复**
+- 后来用 AE工具\ae_lib 图层样式.jsx 的 AELayerStyles.apply() 走了一遍 —— **第一次就成功**，之后所有 executeCommand 立刻恢复正常
+- 同一天里还出现过一次"莫名其妙成功一次"（19:12:57），脚本与失败版本逐字相同
+
+**处理办法**：样式统一走 AE工具\ae_lib 图层样式.jsx，不要自己写 executeCommand。
+
+`js
+$.evalFile(File(".../AE工具/ae_lib 图层样式.jsx"));
+var res = AELayerStyles.apply(layer, "bevelEmboss", {
+    size: 26, depth: 168, soften: 0, angle: 90, altitude: 30,
+    highlightOpacity: 50, shadowOpacity: 25
+});
+// res.ok / res.via（"已开启" | "属性" | "菜单命令"）/ res.applied / res.errors
+`
+
+它已经把上面三条前提、3 次重试、参数别名、颜色 #RRGGBB -> [r,g,b,a]、
+选中状态保存/恢复、回读验证全做掉了。
+
+### 参数只能"样式已启用"之后再设
+
+canSetEnabled=false 时对参数 setValue 会崩。顺序必须是：
+
+`
+先让样式 enabled=true  →  再 setValue 参数  →  回读确认
+`
+
+### 一个反直觉的坑：executeCommand 会把参数重置成默认值
+
+实测：投影 size 设成 30 之后再跑一次 9000，size 变回 5。
+所以**已经开着的样式绝不能再跑命令**，pply() 里是靠 grp.enabled === true 提前返回挡住的。
+
+---
+
+## 二十、PSD 导入别用脚本
+
+pp.project.importFile(io) 导入 100MB+ 的多层 PSD 会直接失败（报上面那句看不懂的错，items 不变），
+大概率是弹了导入选项对话框把脚本卡住。
+
+**用手动导入**：文件 > 导入 > 文件… → 导入种类选「合成 - 保留图层大小」。

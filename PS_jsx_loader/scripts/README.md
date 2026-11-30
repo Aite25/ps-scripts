@@ -48,6 +48,7 @@ PS_jsx_loader\
     │   └── 运行批处理.bat / 停止运行.bat
     ├── 处理所有图层\          独立工具（作用于整个文档）
     ├── 处理选中图层\          独立工具（作用于当前选区）
+    ├── AE工具\                AE 端工具（图层样式库 + 勾选式入口）
     ├── 诊断\                 一次性排查脚本（可随时删）
     ├── 参考_经验\README 踩坑记录.md          ★ 只写「不能这么做」+ 实际报错
     └── 参考_多选与选区\README 多选与选区.md  ★ 失败案例 + 报错原文
@@ -140,6 +141,30 @@ try { ...合并... } finally { if (prev !== null) app.displayDialogs = prev; }
    → 批量必须**串行**（导入一个就应用一个）
 3. 引擎报告：默认写桌面（`ae08报告_*.txt`）+ JSON 旁边（`*_ae08报告.txt`）
    - 静默模式下（`$.global.AE_HANDOFF_QUIET`）主报告改放 `%TEMP%`
+
+### 4.5 给图层加图层样式（AE，2026-11 新增）
+
+| 文件 | 作用 |
+|---|---|
+| `AE工具\ae_lib 图层样式.jsx` | 库：`AELayerStyles.apply(layer, "dropShadow", {...})`、`blur()`、`PRESETS` |
+| `AE工具\ae 图层样式_给选中图层.jsx` | 入口：勾选式界面，作用于选中图层；设 `$.global.AE_LS_CONFIG` 可无界面跑 |
+| `诊断\ae 诊断_图层样式自检.jsx` | 自检：建临时合成全跑一遍 + 导 `%TEMP%\ae_ls_selftest.png`，末行 PASS/FAIL |
+
+**三条实测结论（别凭记忆改）**
+1. 9 种样式在 `layer.property("ADBE Layer Styles")` 的第 2~11 项，
+   matchName 形如 `dropShadow/enabled`、参数是 `dropShadow/blur`。
+2. **一个样式都没开时 `canSetEnabled=false`**，`.enabled = true` 会失败，
+   只能用 `app.executeCommand(9000..9008)`（顺序=菜单顺序：投影/内阴影/外发光/
+   内发光/斜面和浮雕/光泽/颜色叠加/渐变叠加/描边），且要求该合成在前台、图层被选中。
+   开过任意一个样式后 `canSetEnabled` 一直是 true，之后直接 `.enabled` 开关即可。
+3. **`executeCommand` 会把该样式参数重置成默认值**（实测 size=30 → 再跑一次变回 5），
+   所以顺序必须是「先确保打开 → 再设参数」，已开着的不能再跑命令。
+
+**两个坑**
+- `$.evalFile` 在**调用者作用域**里执行，库里的 `var` 只活在加载它的那个函数里 →
+  必须 `$.global.AELayerStyles = AELayerStyles`。否则别的函数引用它会抛
+  `Object of type Error found where a Number, Array, or Property is needed`（连 try/catch 都抓不住）。
+- `comp.saveFrameToPng()` 是**异步落盘**的，调完立刻 `exists` 还是 false，要轮询等 1~3 秒。
 
 ---
 
