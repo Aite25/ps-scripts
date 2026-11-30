@@ -1328,7 +1328,34 @@ function AE_tryStyleCmd(comp, layer, prefix, id, how, report) {
     }
     report.push("      [菜单]   执行完毕");
     try { AE_styleState(layer, prefix, report); } catch (eSt) {}
-    report.push("      [菜单]   命令已执行（成败由后面的『参数回读』判定）");
+
+    /* ★★★ 必须验证：命令执行不抛错 ≠ 样式真的加上了 ★★★
+     *   实测（AE 24.6.2）：
+     *     · 空工程里新建合成 + 纯色层 -> executeCommand(9004) 后 enabled 变 true ✔
+     *     · 一旦工程里加载了 PSD（200+ 项），同一命令执行完 enabled 仍是 false ✘
+     *       （activeItem 已确认是目标合成、图层已确认选中、timeline 已由用户手动打开）
+     *   所以这里读 enabled，没启用就返回 false，让上层如实报"需手动加"，
+     *   而不是像以前那样写一句"✔ 已应用"骗自己。 */
+    var __en = false;
+    try {
+        var __ls = layer.property("ADBE Layer Styles");
+        for (var __g = 1; __g <= __ls.numProperties; __g++) {
+            var __gg = null;
+            try { __gg = __ls.property(__g); } catch (eGG) { continue; }
+            var __mn = "";
+            try { __mn = "" + __gg.matchName; } catch (eGM) { continue; }
+            if (__mn.indexOf(prefix) !== 0) continue;
+            try { __en = (__gg.enabled === true); } catch (eGE) { __en = false; }
+            break;
+        }
+    } catch (eLS) {}
+
+    if (!__en) {
+        report.push("      [菜单]   ★ 命令执行了但样式【没有启用】（canSetEnabled 仍为 false）");
+        report.push("      [菜单]   → 这个 AE 环境下菜单命令不生效，请在 AE 里手动加这个样式");
+        return false;
+    }
+    report.push("      [菜单]   ✔ 已确认样式启用（enabled=true）");
     return true;
 }
 
@@ -1365,7 +1392,9 @@ function AE_applyLayerStyle(comp, layer, m, report) {
     for (var k = 0; k < ids.length; k++) {
         if (AE_tryStyleCmd(comp, layer, m.prefix, ids[k].id, ids[k].how, report)) return true;
     }
-    report.push("      [菜单] ★ 所有候选 ID 都没能执行成功");
+    report.push("      [菜单] ★ 所有候选 ID 都没能让样式真正启用");
+    report.push("      [菜单] ★ 请在 AE 里手动给这一层加【" + m.cn + "】：");
+    report.push("      [菜单]   右键图层 → 图层样式 → " + m.cn + "，然后按 PS 的参数调值");
     return false;
 }
 
