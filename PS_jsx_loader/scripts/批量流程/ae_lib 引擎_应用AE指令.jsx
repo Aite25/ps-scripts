@@ -383,7 +383,8 @@ function AE_handleFolderStyles(op, report) {
     report.push("  图层样式：");
     /* ★ 不在这里直接应用 —— 排进队列，等所有图层操作做完再统一加
        （AE 图层样式走异步工作队列，早加容易在关工程时崩） */
-    AE_queueStyleTask(nm, op.layerEffects, "文件夹「" + nm + "」（无蒙版）", report);
+    AE_queueStyleTask(nm, op.layerEffects, "文件夹「" + nm + "」（无蒙版）", report,
+                      (AE_has(op, "containerChain") ? op.containerChain : null));
     return { ok: true, skip: false };
 }
 
@@ -2185,7 +2186,8 @@ function AE_Apply(data, f) {
                 /* 文件夹自己的图层样式 -> 排进队列（最后统一应用） */
                 if (op.layerEffects && fm && fm.ok) {
                     AE_queueStyleTask(AE_S((op.target || {}).name, ""), op.layerEffects,
-                                      "文件夹「" + AE_S((op.target || {}).name, "") + "」（带蒙版）", report);
+                                      "文件夹「" + AE_S((op.target || {}).name, "") + "」（带蒙版）", report,
+                                      (AE_has(op, "containerChain") ? op.containerChain : null));
                 }
                 report.push("");
                 continue;
@@ -2390,7 +2392,8 @@ function AE_Apply(data, f) {
             } else if (AE_has(op, "layerEffects") && op.layerEffects) {
                 /* 兼容旧 JSON（单个 layerEffects） */
                 AE_queueStyleTask(AE_S(folder.name, ""), op.layerEffects,
-                                  "文件夹「" + AE_S(folder.name, "") + "」（旧格式）", report);
+                                  "文件夹「" + AE_S(folder.name, "") + "」（旧格式）", report,
+                                  (AE_has(op, "containerChain") ? op.containerChain : null));
             } else {
                 report.push("  （JSON 里没有文件夹样式记录）");
             }
