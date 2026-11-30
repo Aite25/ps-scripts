@@ -608,8 +608,22 @@ function AE_copyOneIntoComp(srcComp, srcName, origName, targetComp, report) {
      * 若不检查，重跑会把副本再复制一遍（合成里出现两个「图层 21」）。
      * 判据：副本层的来源合成名（如「__AE_图层 21」）在目标合成里已经有了，就认为复制过。
      * 用 srcName（而不是 origName）最准 —— 改名之后 .source.name 仍然是那个 __AE_ 名字。 */
+    /* ★ 按【来源合成名】找，不能按图层名找 ——
+       第一次复制后那层已经改名成 PS 里的原名（如「图层 21」），
+       而 srcName 是「__AE_图层 21」；按名字找永远找不到，就会重复复制（踩过）。 */
     var dup = null;
-    try { dup = AE_findLayerInComp(targetComp, srcName); } catch (eDup) { dup = null; }
+    try {
+        for (var dq = 1; dq <= targetComp.numLayers; dq++) {
+            var dl = null;
+            try { dl = targetComp.layer(dq); } catch (eDL) { continue; }
+            var ds = null;
+            try { ds = dl.source; } catch (eDS) { continue; }
+            if (!ds) continue;
+            var dsn = "";
+            try { dsn = "" + ds.name; } catch (eDN) { continue; }
+            if (dsn === srcName) { dup = dl; break; }
+        }
+    } catch (eDup) { dup = null; }
     if (dup) {
         report.push("  · 「" + srcName + "」已经复制过（目标合成本来就有），跳过复制");
         try { if (("" + dup.name) !== origName) dup.name = origName; } catch (eDup2) {}
