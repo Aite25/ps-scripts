@@ -1805,6 +1805,32 @@ function AE_primeStyleCommands(report) {
     }
 }
 
+/* ★★★ 样式命令未就绪时的弹框 ★★★
+ * 实测（2026-11-30，2/2 复现）：在 AE 界面里手动加过一次图层样式之后，
+ * app.executeCommand(9000~9008) 立刻从"全哑"变成"全通"。所以这里直接问用户，
+ * 让他点一下，然后我们重新自检一遍，而不是让他对着 0 个成功去猜。
+ *
+ * 桥驱动（AE_HANDOFF_QUIET=true）时【不弹】：那会卡住宿主的 JS 引擎，桥会一直等。
+ * -------------------------------------------------------------------------- */
+function AE_askWarmup(report) {
+    if ($.global.AE_HANDOFF_QUIET) {
+        report.push("     （安静模式，不弹框；请手动在 AE 里加一次图层样式后重跑）");
+        return false;
+    }
+    var msg = "【图层样式命令还没就绪】" + "\n\n" +
+              "AE 这个会话里，脚本调用「图层 > 图层样式」的命令是无效的；" + "\n" +
+              "在 AE 界面里手动用过一次之后，脚本就能正常加了。" + "\n\n" +
+              "请在 AE 里做一次（只这一次）：" + "\n" +
+              "  1. 随便选一个图层（哪个都行，临时层也行）" + "\n" +
+              "  2. 右键 → 图层样式 → 斜面和浮雕（或任意一项）" + "\n" +
+              "  3. 加完可以把那一层删掉，不影响本次处理" + "\n" +
+              "  4. 回到这个对话框点【确定】，我会重新检测" + "\n\n" +
+              "点【取消】= 这次不做图层样式，副本/遮罩照常处理。";
+    var ok = false;
+    try { ok = confirm(msg); } catch (eC) { ok = false; }
+    return ok;
+}
+
 function AE_flushStyleTasks(report) {
     var n = AE_STYLE_TASKS.length;
     report.push("");
@@ -1813,15 +1839,30 @@ function AE_flushStyleTasks(report) {
     /* ★ 先做界面预热（没有活动合成时先打开主合成），否则图层样式菜单命令不生效 */
     try { AE_warmUpViewer(report); } catch (eWU) { report.push("  （预热出错：" + eWU + "）"); }
 
-    /* ★ 命令就绪自检 */
+    /* ★ 命令就绪自检：不成就弹框让用户手动点一下，然后重新检测（最多 5 轮） */
     var primed = false;
     try { primed = AE_primeStyleCommands(report); } catch (ePrime) { primed = false; }
     if (primed) {
         report.push("  ✔ 样式命令自检通过（临时层上试加斜面和浮雕成功）");
     } else {
-        report.push("  ★★ 样式命令自检【失败】：这个 AE 会话里 app.executeCommand(9004) 无效。");
-        report.push("     → 请先手动跑一次「AE工具/ae 图层样式_给选中图层.jsx」，再重跑本脚本；");
-        report.push("     → 或者直接在 AE 里手动给这几层加样式。下面的结果多半全是 0。");
+        report.push("  ★★ 样式命令自检【失败】：这个 AE 会话里 app.executeCommand(9004) 无效");
+        var round = 0;
+        while (!primed && round < 5) {
+            round++;
+            report.push("     （第 " + round + " 轮：弹框请用户手动加一次图层样式）");
+            var goOn = false;
+            try { goOn = AE_askWarmup(report); } catch (eAsk) { goOn = false; }
+            if (!goOn) {
+                report.push("     → 用户选择跳过图层样式；副本/遮罩不受影响");
+                break;
+            }
+            try { primed = AE_primeStyleCommands(report); } catch (ePrime2) { primed = false; }
+            if (primed) report.push("     ✔ 这次自检通过了");
+            else report.push("     ✘ 还是不行，再试一次（或点取消跳过）");
+        }
+        if (!primed) {
+            report.push("  ★ 仍然不可用：下面 5 个样式大概率全是 0，请事后在 AE 里手动加。");
+        }
     }
     var ok = 0;
     AE_FX_EYE_OFF = 0;         /* 队列开始，重新计数 */
