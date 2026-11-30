@@ -18,13 +18,22 @@
     function getId(L) { try { return L.id; } catch (e) { return -1; } }
 
     /* 按 id 取图层描述符 */
+    /* ★ 两段式（和 ps 07 的 descOf 一致）：
+       先 Prpr/null，失败再直接按 id 取整个图层描述符。
+       实测：这套 PS 上第一段会返回 null，必须靠第二段兜底。 */
     function descOfId(id) {
         try {
             var ref = new ActionReference();
             ref.putProperty(cid("Prpr"), cid("null"));
             ref.putIdentifier(cid("Lyr "), id);
-            return executeActionGet(ref);
-        } catch (e) { return null; }
+            var d1 = executeActionGet(ref);
+            if (d1 && d1.count > 0) return d1;
+        } catch (e1) {}
+        try {
+            var r2 = new ActionReference();
+            r2.putIdentifier(cid("Lyr "), id);
+            return executeActionGet(r2);
+        } catch (e2) { return null; }
     }
 
     var out = [];

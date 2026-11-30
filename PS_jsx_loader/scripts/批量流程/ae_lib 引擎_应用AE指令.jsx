@@ -1743,10 +1743,57 @@ var AE_STYLE_TASKS = [];
 /* ★ 本次运行里"PS 里眼睛关着、按需求跳过"的效果总数（队列开始时清零） */
 var AE_FX_EYE_OFF = 0;
 
-function AE_queueStyleTask(name, effects, label, report) {
+function AE_queueStyleTask(name, effects, label, report, chain) {
     if (!effects) return;
-    AE_STYLE_TASKS.push({ name: name, effects: effects, label: label });
+    /* ★ chain 一定要带上：2026-11-30 的事故就是排队时丢了 containerChain，
+       导致「装饰-光点」按名字撞到了同名但没样式的那个层上。 */
+    AE_STYLE_TASKS.push({ name: name, effects: effects, label: label, chain: chain || null });
     report.push("  （图层样式已排入队列，稍后统一应用：" + label + "）");
+}
+
+/* ★★★ 样式菜单命令"就绪自检" ★★★
+ * 实测（2026-11-30，两次复现）：刚启动的 AE 里 app.executeCommand(9000~9008)
+ * 全部无效 —— 不抛错，但 canSetEnabled 一直是 false，一个样式都加不上；
+ * 同一台机器、同一个 AE，某些时刻又完全正常。空工程、10 次重试、重启 AE 都不解决。
+ *
+ * 所以动真的之前，先在一个临时合成 + 纯色层上试一次：
+ *   ✔ 成功 -> 后面几个样式大概率都能成
+ *   ✘ 失败 -> 报告里明说"AE 命令未就绪"，别让用户对着 0 个成功猜。
+ * -------------------------------------------------------------------------- */
+function AE_primeStyleCommands(report) {
+    var tmp = null;
+    try {
+        tmp = app.project.items.addComp("__AE_prime", 64, 64, 1, 1, 25);
+        var s = tmp.layers.addSolid([0.5, 0.5, 0.5], "__AE_prime_solid", 64, 64, 1);
+        try { tmp.openInViewer(); } catch (e0) {}
+        try { $.sleep(300); } catch (e1) {}
+        for (var q = 1; q <= tmp.numLayers; q++) { try { tmp.layer(q).selected = false; } catch (e2) {} }
+        try { s.selected = true; } catch (e3) {}
+        var grp = null;
+        try {
+            var ls = s.property("ADBE Layer Styles");
+            for (var g = 1; g <= ls.numProperties; g++) {
+                var gg = null;
+                try { gg = ls.property(g); } catch (e4) { continue; }
+                var mn = "";
+                try { mn = "" + gg.matchName; } catch (e5) { continue; }
+                if (mn === "bevelEmboss/enabled") { grp = gg; break; }
+            }
+        } catch (e6) {}
+        if (!grp) return false;
+        for (var t = 0; t < 5; t++) {
+            try { app.executeCommand(9004); } catch (e7) {}
+            var en = false;
+            try { en = (grp.enabled === true); } catch (e8) {}
+            if (en) return true;
+            try { $.sleep(250); } catch (e9) {}
+        }
+        return false;
+    } catch (eAll) {
+        return false;
+    } finally {
+        try { if (tmp) tmp.remove(); } catch (e10) {}
+    }
 }
 
 function AE_flushStyleTasks(report) {
@@ -1756,13 +1803,25 @@ function AE_flushStyleTasks(report) {
     report.push("===== 统一应用图层样式（" + n + " 项；放在所有图层操作之后，降低 AE 崩溃风险）=====");
     /* ★ 先做界面预热（没有活动合成时先打开主合成），否则图层样式菜单命令不生效 */
     try { AE_warmUpViewer(report); } catch (eWU) { report.push("  （预热出错：" + eWU + "）"); }
+
+    /* ★ 命令就绪自检 */
+    var primed = false;
+    try { primed = AE_primeStyleCommands(report); } catch (ePrime) { primed = false; }
+    if (primed) {
+        report.push("  ✔ 样式命令自检通过（临时层上试加斜面和浮雕成功）");
+    } else {
+        report.push("  ★★ 样式命令自检【失败】：这个 AE 会话里 app.executeCommand(9004) 无效。");
+        report.push("     → 请先手动跑一次「AE工具/ae 图层样式_给选中图层.jsx」，再重跑本脚本；");
+        report.push("     → 或者直接在 AE 里手动给这几层加样式。下面的结果多半全是 0。");
+    }
     var ok = 0;
     AE_FX_EYE_OFF = 0;         /* 队列开始，重新计数 */
     for (var i = 0; i < n; i++) {
         var t = AE_STYLE_TASKS[i];
         report.push("【样式 " + (i + 1) + "/" + n + "】" + t.label);
         try {
-            if (AE_restoreLayerEffects({ layerEffects: t.effects, folder: { name: t.name } }, report)) ok++;
+            if (AE_restoreLayerEffects({ layerEffects: t.effects, folder: { name: t.name },
+                                         containerChain: t.chain }, report)) ok++;
         } catch (e) {
             report.push("  ⚠ 这一项出错：" + e);
         }
@@ -2317,7 +2376,8 @@ function AE_Apply(data, f) {
                 for (var fs = 0; fs < op.folderStyles.length; fs++) {
                     var ent = op.folderStyles[fs];
                     AE_queueStyleTask(AE_S(ent.name, ""), ent.layerEffects,
-                                      "文件夹「" + AE_S(ent.name, "") + "」（" + AE_S(ent.path, "") + "）", report);
+                                      "文件夹「" + AE_S(ent.name, "") + "」（" + AE_S(ent.path, "") + "）", report,
+                                   (AE_has(op, "containerChain") ? op.containerChain : null));
                 }
             } else if (AE_has(op, "layerEffects") && op.layerEffects) {
                 /* 兼容旧 JSON（单个 layerEffects） */
