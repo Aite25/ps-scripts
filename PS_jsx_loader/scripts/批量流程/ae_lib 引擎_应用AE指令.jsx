@@ -603,6 +603,20 @@ function AE_copyOneIntoComp(srcComp, srcName, origName, targetComp, report) {
     var srcLayer = AE_findLayerInComp(srcComp, srcName);
     if (!srcLayer) { report.push("  ★ 在「" + srcComp.name + "」里找不到副本层「" + srcName + "」，跳过"); return null; }
 
+    /* ★★★ 幂等守卫：已经复制过就不再复制 ★★★
+     * 场景：第一次跑时图层样式命令没就绪 -> 用户被弹框跳过样式 -> 加完样式后重跑 ae08。
+     * 若不检查，重跑会把副本再复制一遍（合成里出现两个「图层 21」）。
+     * 判据：副本层的来源合成名（如「__AE_图层 21」）在目标合成里已经有了，就认为复制过。
+     * 用 srcName（而不是 origName）最准 —— 改名之后 .source.name 仍然是那个 __AE_ 名字。 */
+    var dup = null;
+    try { dup = AE_findLayerInComp(targetComp, srcName); } catch (eDup) { dup = null; }
+    if (dup) {
+        report.push("  · 「" + srcName + "」已经复制过（目标合成本来就有），跳过复制");
+        try { if (("" + dup.name) !== origName) dup.name = origName; } catch (eDup2) {}
+        try { dup.enabled = true; } catch (eDup3) {}
+        return dup;
+    }
+
     /* ★★ 不能依赖 copyToComp() 的返回值 ★★
        实测：这个 AE 版本里 copyToComp() 返回 undefined（虽然复制成功了），
        原来直接判断返回值 -> 误报"复制返回空"，整段跳过。
@@ -1812,23 +1826,32 @@ function AE_primeStyleCommands(report) {
  *
  * 桥驱动（AE_HANDOFF_QUIET=true）时【不弹】：那会卡住宿主的 JS 引擎，桥会一直等。
  * -------------------------------------------------------------------------- */
+/* ★ 只弹一次、只有一个【确定】按钮的告知框。
+ *
+ * 为什么不能用 confirm 循环（2026-11-30 踩过）：
+ *   confirm/alert 都是【模态】的 —— 弹窗期间用户根本没法去 AE 里操作。
+ *   原来写的是"点确定后我重新检测"，可用户在这一步做不了任何事，
+ *   检测必然还是失败，于是又弹一次，最多弹 5 次，用户只能点"否"结束。
+ *   而且 confirm 的按钮是【是/否】，文案里写"确定/取消"也对不上。
+ *
+ * 现在：弹一次、讲清楚，然后本次直接跳过样式（副本/遮罩/位置/不透明度都照常），
+ *       让用户下次跑之前先手动加一次样式。 */
 function AE_askWarmup(report) {
     if ($.global.AE_HANDOFF_QUIET) {
-        report.push("     （安静模式，不弹框；请手动在 AE 里加一次图层样式后重跑）");
+        report.push("     （安静模式，不弹框；请手动在 AE 里加一次图层样式后再跑）");
         return false;
     }
-    var msg = "【图层样式命令还没就绪】" + "\n\n" +
-              "AE 这个会话里，脚本调用「图层 > 图层样式」的命令是无效的；" + "\n" +
-              "在 AE 界面里手动用过一次之后，脚本就能正常加了。" + "\n\n" +
-              "请在 AE 里做一次（只这一次）：" + "\n" +
-              "  1. 随便选一个图层（哪个都行，临时层也行）" + "\n" +
-              "  2. 右键 → 图层样式 → 斜面和浮雕（或任意一项）" + "\n" +
-              "  3. 加完可以把那一层删掉，不影响本次处理" + "\n" +
-              "  4. 回到这个对话框点【确定】，我会重新检测" + "\n\n" +
-              "点【取消】= 这次不做图层样式，副本/遮罩照常处理。";
-    var ok = false;
-    try { ok = confirm(msg); } catch (eC) { ok = false; }
-    return ok;
+    var msg = "【本次没有还原图层样式】" + "\n\n" +
+              "原因：这个 AE 会话里，脚本调用「图层 > 图层样式」的命令暂时无效。" + "\n" +
+              "（在 AE 界面里手动用过一次之后就会恢复，这是 AE 侧的现象，不是脚本出错）" + "\n\n" +
+              "本次已经做完的：副本、alpha 遮罩、位置、不透明度 —— 都不受影响。" + "\n" +
+              "本次跳过的：图层样式（斜面和浮雕 / 颜色叠加 / 外发光 等）。" + "\n\n" +
+              "★ 下次跑之前，请先在 AE 里做一次：" + "\n" +
+              "   随便选一个图层 → 右键 → 图层样式 → 斜面和浮雕" + "\n" +
+              "   （加完可以把那一层删掉，不影响处理）" + "\n" +
+              "   然后再运行 ae08，图层样式就能自动加上。";
+    try { alert(msg); } catch (eA) {}
+    return false;
 }
 
 function AE_flushStyleTasks(report) {
@@ -1846,23 +1869,11 @@ function AE_flushStyleTasks(report) {
         report.push("  ✔ 样式命令自检通过（临时层上试加斜面和浮雕成功）");
     } else {
         report.push("  ★★ 样式命令自检【失败】：这个 AE 会话里 app.executeCommand(9004) 无效");
-        var round = 0;
-        while (!primed && round < 5) {
-            round++;
-            report.push("     （第 " + round + " 轮：弹框请用户手动加一次图层样式）");
-            var goOn = false;
-            try { goOn = AE_askWarmup(report); } catch (eAsk) { goOn = false; }
-            if (!goOn) {
-                report.push("     → 用户选择跳过图层样式；副本/遮罩不受影响");
-                break;
-            }
-            try { primed = AE_primeStyleCommands(report); } catch (ePrime2) { primed = false; }
-            if (primed) report.push("     ✔ 这次自检通过了");
-            else report.push("     ✘ 还是不行，再试一次（或点取消跳过）");
-        }
-        if (!primed) {
-            report.push("  ★ 仍然不可用：下面 5 个样式大概率全是 0，请事后在 AE 里手动加。");
-        }
+        /* ★ 只弹一次告知框，不循环 —— 模态弹窗期间用户没法去 AE 里操作，
+           所以"点确定后重新检测"这个设计是行不通的（踩过：连弹 5 次）。 */
+        try { AE_askWarmup(report); } catch (eAsk) {}
+        report.push("     → 本次跳过图层样式；副本/遮罩/位置/不透明度不受影响");
+        report.push("     → 下次跑之前请先在 AE 里手动给任意一层加一次图层样式（可删掉）");
     }
     var ok = 0;
     AE_FX_EYE_OFF = 0;         /* 队列开始，重新计数 */
