@@ -1031,7 +1031,8 @@ function doWorkInner() {
          · __probe_*        （诊断探针留下的测试文件夹）
        安全规则：
          · 只处理【文档根级】的（不深入文件夹，免得误删用户的东西）
-         · __AE_结构 / __AE_jsonCopies 只在【空的】时候删（万一有内容就保留并关灯）
+ *          · __AE_结构 / __AE_jsonCopies 一律删（名字就是本脚本产物；
+ *            以前只删"空的"，重跑一次就多出一个 __AE_结构）
          · __probe_* 一律删（名字就是探针专用）
          · 顺序：从后往前删，避免数组下标错位 */
     try {
@@ -1046,7 +1047,10 @@ function doWorkInner() {
             if (!isProbe && !isMine) continue;
             var cnt0 = -1;
             try { cnt0 = L0.layers.length; } catch (eC0) { cnt0 = -1; }
-            if (isProbe || cnt0 === 0) {
+            /* ★ 本脚本自己的产物（__AE_结构 / __AE_jsonCopies）无条件删 ——
+               以前是"空了才删"，但那两个跑完一定有内容，于是重跑会在文档里
+               再叠一个 __AE_结构（实测出现了两个，AE 端也会因此定位混乱）。 */
+            if (isProbe || isMine) {
                 try { L0.remove(); cleaned.push(n0); } catch (eR0) {
                     try { L0.visible = false; } catch (eV0) {}
                     cleaned.push(n0 + "（删不掉，已关灯）");
@@ -1059,7 +1063,6 @@ function doWorkInner() {
         if (cleaned.length > 0) R.notes.push("开头清理上次遗留：" + cleaned.join("；"));
     } catch (eClean0) { R.notes.push("开头清理出错：" + cleanMsg("" + eClean0)); }
 
-    var scan = scanDoc();
     var scan = scanDoc();
     R.folders = scan.folders.length;
     /* ★ foldersWithMask 只统计【真的带蒙版】的文件夹（scan.folders 现在包含所有文件夹） */
