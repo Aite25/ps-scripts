@@ -750,3 +750,39 @@ executeAction(charIDToTypeID("Mrg2"), new ActionDescriptor(), DialogModes.NO);
 
 **结论**：**凡是想"合并多个图层"，一律走 Mrg2 + 真实选区** ✔
 "逐层 merge 向下" 这条路在本项目已被证否 ✗ ✔
+
+---
+
+## 十七、AE 侧：这个环境里哪些属性【不能碰】
+
+在 AE 24.6.2（中文版 + CEP 桥）上实测，有几处属性访问会**不是抛异常，而是直接把整个脚本打死**——	ry/catch 抓不住，脚本停在那一行，后面的代码一行都不执行。
+
+### ✗ 会打死脚本（绝对不要读）
+
+| 写法 | 现象 |
+|---|---|
+| layer.opacity | 一读就崩：Object of type Error found where a Number, Array, or Property is needed |
+| layer.property("ADBE Layer Styles").property(i).value | 同上（读样式子属性的值） |
+| layer.property("ADBE Blend Mode").value | 同上 |
+
+### ✔ 可用（实测通过）
+
+| 目的 | 正确写法 |
+|---|---|
+| 读不透明度 | layer.transform.opacity.value |
+| 设不透明度 | layer.transform.opacity.setValue(52.16) |
+| 读混合模式 | ✗ **无解**（layer.blendMode 返回 undefined，属性 .value 会崩） |
+| 设混合模式 | layer.blendMode = BlendingMode.MULTIPLY —— **写不抛错**，但读不回来验证 |
+| 加图层样式 | pp.executeCommand(9004)（斜面和浮雕）/ 9006 颜色叠加 / 9007 渐变叠加 / 9008 描边 |
+| 枚举样式组 | ls.numProperties / .property(i).name / .matchName / .numProperties 都安全 |
+| **设样式参数** | ✗ setValue() 在部分子属性上同样会打死脚本，不可用 |
+
+### 用法建议
+
+1. **要读值，别读 layer.xxx，走 layer.transform.xxx**
+2. **混合模式只能写、不能校验**——写完就当成功，让用户肉眼看
+3. **图层样式只能"加上"，参数得手动调**——脚本能保证"有这个效果"，保证不了"参数对"
+
+### 为什么会在这种地方崩
+
+AE 的图层样式属于异步工作队列（BEE_WorkQueue），ExtendScript 桥接层对 menu 型属性（混合模式、样式里的下拉项）的读写没有做完整封装，某些状态下直接触发宿主层错误。这与脚本逻辑无关，	ry/catch 也拦不住，只能绕开。
