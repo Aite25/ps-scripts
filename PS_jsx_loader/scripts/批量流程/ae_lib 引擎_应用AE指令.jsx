@@ -1868,6 +1868,68 @@ function AE_askWarmup(report) {
     return false;
 }
 
+/* ★★★ 样式命令闸门（放在整个 ae08 的【最前面】）★★★
+ * 需求：自检不通过时弹一个框，两个选项 ——
+ *   【强行执行】继续跑（样式可能加不上，其它照做）
+ *   【取消】   这次【什么都不做】，一行都不改
+ *
+ * 为什么必须在最前面：样式是最后一步，那时候副本/遮罩早就改完了，
+ * 再让用户"取消"就没意义了。
+ *
+ * confirm() 只能给"是/否"，所以这里用 ScriptUI 的 dialog 自定义按钮。
+ * 桥驱动（AE_HANDOFF_QUIET）时不弹框，直接放行，免得卡住宿主 JS 引擎。
+ * -------------------------------------------------------------------------- */
+function AE_warmupGate(report) {
+    var primed = false;
+    try { primed = AE_primeStyleCommands(report); } catch (eP) { primed = false; }
+    if (primed) {
+        report.push("  ✔ 样式命令自检通过（临时层上试加斜面和浮雕成功）");
+        return true;
+    }
+    report.push("  ★★ 样式命令自检【失败】：这个 AE 会话里 app.executeCommand(9004) 无效");
+
+    if ($.global.AE_HANDOFF_QUIET) {
+        report.push("     （桥驱动模式，不弹框；继续执行，样式可能加不上）");
+        return true;
+    }
+
+    var choice = "cancel";
+    try {
+        var w = new Window("dialog", "图层样式命令未就绪");
+        w.orientation = "column";
+        w.alignChildren = "left";
+        var t1 = w.add("statictext", undefined,
+            "这个 AE 会话里，脚本调用「图层 > 图层样式」的命令暂时无效。");
+        t1.preferredSize.width = 520;
+        var t2 = w.add("statictext", undefined,
+            "（在 AE 界面里手动用过一次之后就会恢复，这是 AE 侧的现象）");
+        t2.preferredSize.width = 520;
+        w.add("statictext", undefined, " ");
+        var t3 = w.add("statictext", undefined, "现在有两个选择：");
+        var t4 = w.add("statictext", undefined,
+            "· 强行执行：继续跑，副本/遮罩照做，样式可能加不上");
+        var t5 = w.add("statictext", undefined,
+            "· 取消：这次什么都不做，工程保持原样");
+        w.add("statictext", undefined, " ");
+        var grp = w.add("group");
+        grp.alignment = "right";
+        var bForce = grp.add("button", undefined, "强行执行");
+        var bCancel = grp.add("button", undefined, "取消");
+        bForce.onClick = function () { choice = "force"; try { w.close(); } catch (e1) {} };
+        bCancel.onClick = function () { choice = "cancel"; try { w.close(); } catch (e2) {} };
+        w.show();
+    } catch (eDlg) {
+        report.push("     （弹框失败：" + eDlg + "；按取消处理，本次不执行）");
+        choice = "cancel";
+    }
+    if (choice === "force") {
+        report.push("     → 用户选择【强行执行】");
+        return true;
+    }
+    report.push("     → 用户选择【取消】，本次什么都不做");
+    return false;
+}
+
 function AE_flushStyleTasks(report) {
     var n = AE_STYLE_TASKS.length;
     report.push("");
@@ -1882,11 +1944,7 @@ function AE_flushStyleTasks(report) {
     if (primed) {
         report.push("  ✔ 样式命令自检通过（临时层上试加斜面和浮雕成功）");
     } else {
-        report.push("  ★★ 样式命令自检【失败】：这个 AE 会话里 app.executeCommand(9004) 无效");
-        /* ★ 只弹一次告知框，不循环 —— 模态弹窗期间用户没法去 AE 里操作，
-           所以"点确定后重新检测"这个设计是行不通的（踩过：连弹 5 次）。 */
-        try { AE_askWarmup(report); } catch (eAsk) {}
-        report.push("     → 本次跳过图层样式；副本/遮罩/位置/不透明度不受影响");
+        report.push("  ★★ 样式命令仍然无效：本次跳过图层样式（副本/遮罩/位置/不透明度不受影响）");
         report.push("     → 下次跑之前请先在 AE 里手动给任意一层加一次图层样式（可删掉）");
     }
     var ok = 0;
@@ -2206,6 +2264,22 @@ function AE_Apply(data, f) {
     } catch (eChk) { L2("    （字段检查出错：" + eChk + "）"); }
     var doc = data.doc || {};
     L2("文档：" + AE_S(doc.name, "?") + "　" + AE_S(doc.width, "?") + "x" + AE_S(doc.height, "?"));
+
+    /* ★★★ 样式命令闸门：放在【任何图层操作之前、撤销组之前】★★★
+     * 自检不过就问用户：强行执行 / 取消。
+     * 取消 = 直接 return，一行都不改（工程保持原样）。 */
+    if (AE_TRY_FX) {
+        var __gateOK = true;
+        try { __gateOK = AE_warmupGate(report); } catch (eGate) { __gateOK = true; }
+        if (!__gateOK) {
+            L2("");
+            L2("★★ 用户选择取消：本次没有做任何修改，工程保持原样。");
+            report.push("");
+            report.push("★★ 已取消：本次没有做任何修改。");
+            report.push("   → 需要的话，先在 AE 里随便给一层加一次图层样式，再重跑。");
+            return;
+        }
+    }
 
     /* ★ 整个操作包进【一个】撤销组 */
     var undoOpened = false;
