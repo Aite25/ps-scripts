@@ -1657,6 +1657,74 @@ function AE_setLsParams(layer, prefix, one, report) {
     return ok;
 }
 
+/* ★★★ 按 containerChain 精确定位"样式目标层" ★★★
+ * --------------------------------------------------------------------------
+ * 为什么需要它（2026-11-30 事故）：
+ *   PSD 里有两个都叫「装饰-光点」的文件夹 ——
+ *     埃塔-精一 / 装饰-光点            （直接子文件夹）
+ *     埃塔-精一 / 背景 / 装饰-光点      （JSON 里记的是这个）
+ *   而 AE_findFxTarget() 是"从主合成深度优先、按名字取第一个匹配"，
+ *   于是命中了上面那个，把外层发光和颜色叠加加到了【错的图层】上，
+ *   AE 合成看起来就和 PSD 不一样了。
+ *
+ * 做法：沿着 containerChain 一段段往下走（每段只认"源名 == 这一段名"的层），
+ *       走到容器合成后，再在【那个合成里】找名字等于 nm 的文件夹层。
+ *       找不到就返回 null，让调用方退回旧的全工程搜索。
+ * -------------------------------------------------------------------------- */
+function AE_findFxTargetByChain(chain, nm) {
+    if (!chain || chain.length === 0 || !nm) return null;
+    var root = null;
+    try { root = AE_findRootComp(); } catch (e0) {}
+    if (!root) return null;
+
+    function findBySourceName(comp, name) {
+        for (var k = 1; k <= comp.numLayers; k++) {
+            var L = null;
+            try { L = comp.layer(k); } catch (e1) { continue; }
+            var s = null;
+            try { s = L.source; } catch (e2) { continue; }
+            if (!(s instanceof CompItem)) continue;
+            var sn = "";
+            try { sn = "" + s.name; } catch (e3) { continue; }
+            if (sn === name) return L;
+        }
+        return null;
+    }
+
+    var cur = root;
+    for (var i = 0; i < chain.length; i++) {
+        var lay = findBySourceName(cur, chain[i]);
+        if (!lay) {
+            /* chain[0] 有时候是"文档名"而不是合成名，这时跳过它继续 */
+            if (i === 0) continue;
+            return null;
+        }
+        var nxt = null;
+        try { nxt = lay.source; } catch (e4) {}
+        if (!(nxt instanceof CompItem)) return null;
+        cur = nxt;
+    }
+
+    var hit = null;
+    for (var q = 1; q <= cur.numLayers; q++) {
+        var L2 = null;
+        try { L2 = cur.layer(q); } catch (e5) { continue; }
+        var s2 = null;
+        try { s2 = L2.source; } catch (e6) { continue; }
+        if (!(s2 instanceof CompItem)) continue;
+        var sn2 = "";
+        try { sn2 = "" + s2.name; } catch (e7) { continue; }
+        if (sn2 === nm) { hit = L2; break; }
+    }
+    if (!hit) return null;
+    return {
+        comp: cur,
+        layer: hit,
+        how: "按 containerChain 精确定位（" + chain.join(" → ") + " → " + nm + "，" +
+             "共 " + cur.numLayers + " 层的容器里找到）"
+    };
+}
+
 /* ==========================================================================
  * ★★ 图层样式统一【最后】应用 ★★
  * --------------------------------------------------------------------------
@@ -1810,9 +1878,21 @@ function AE_restoreLayerEffects(op, report) {
     var nm = AE_S((op.target && op.target.name) ? op.target.name : ((op.folder && op.folder.name) ? op.folder.name : ""), "");
     if (!nm) { report.push("  · 样式记录里没有目标名字，跳过"); return false; }
 
-    report.push("    正在查找代表文件夹「" + nm + "」的图层（主合成往下搜索，有访问上限）…");
-    var hit = AE_findFxTarget(nm);
-    report.push("    查找结束。");
+    /* ★ 先按 JSON 里记的 containerChain 精确找（避免同名文件夹串台），
+       失败再退回"全工程按名字搜索"。 */
+    var chain = AE_has(op, "containerChain") ? op.containerChain : null;
+    var hit = null;
+    if (chain && chain.length > 0) {
+        report.push("    正在按 containerChain 精确定位（" + chain.join(" → ") + " → " + nm + "）…");
+        hit = AE_findFxTargetByChain(chain, nm);
+        if (hit) report.push("      ✔ 精确命中");
+        else report.push("      · 链上没有完全对上的，退回全工程搜索");
+    }
+    if (!hit) {
+        report.push("    正在查找代表文件夹「" + nm + "」的图层（主合成往下搜索，有访问上限）…");
+        hit = AE_findFxTarget(nm);
+        report.push("    查找结束。");
+    }
     if (!hit) { report.push("  ★ 找不到代表文件夹「" + nm + "」的图层，无法还原样式"); return false; }
     report.push("    样式目标：合成「" + hit.comp.name + "」里的图层「" + hit.layer.name + "」（" + hit.how + "）");
 
