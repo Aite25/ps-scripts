@@ -458,16 +458,39 @@ function AE_resolveCompByChain(chain, report, requireLayerName) {
     if (!mainComp) { logs.push("    ★ 找不到根合成"); return { comp: null, logs: logs }; }
     logs.push("    根合成 = 「" + mainComp.name + "」（" + mainComp.numLayers + " 层）");
 
-    /* ★★★ 跳过 chain 的第一段：它通常是"文档名"，而根合成就是那个文档合成 ★★★
-       实测：chain = ["埃塔-精一", "星星"]，根合成 = 「埃塔-精一_已处理」，
-       但合成里并没有一层"源是叫『埃塔-精一』的合成"—— 所以第一步就断，永远走不通。
-       判定：根合成名字和 chain[0] 互为前缀，就认为这一段指的是根合成本身。 */
+    /* ★★★ chain 第一段要不要跳过，必须先看根合成里有没有这一层 ★★★
+     *
+     * 两种真实情况（都出现过）：
+     *   A. 根合成里【有】一层，其源是名叫 chain[0] 的合成
+     *      例：PSD 顶层有个组叫「埃塔-精一」，导入后根合成有 layer2 src=comp:埃塔-精一(15)
+     *      -> 这一段必须【走进去】，不能跳（跳过就永远找不到里面的「星星」）
+     *   B. 根合成里【没有】这一层，chain[0] 只是"文档名"
+     *      -> 跳过它，从 chain[1] 开始找
+     *
+     * 以前的写法只看"根合成名与 chain[0] 互为前缀"，遇到情况 A 会误跳
+     * （「埃塔-精一_已处理」以「埃塔-精一」开头），于是 21 项全部走不通。
+     * 现在改成"先探测有没有这一层"，以事实为准。 */
     if (chain.length > 1) {
         var __c0 = "" + chain[0];
-        var __mn = "" + mainComp.name;
-        if (__mn === __c0 || __mn.indexOf(__c0) === 0 || __c0.indexOf(__mn) === 0) {
-            logs.push("    （chain 第一段「" + __c0 + "」＝根合成本身，跳过）");
+        var __hasFirst = false;
+        try {
+            for (var __k = 1; __k <= mainComp.numLayers; __k++) {
+                var __L = null, __s = null;
+                try { __L = mainComp.layer(__k); } catch (eCL1) { continue; }
+                try { __s = __L ? __L.source : null; } catch (eCL2) { __s = null; }
+                if (!__s) continue;
+                if (!(__s instanceof CompItem)) continue;
+                var __sn = "";
+                try { __sn = "" + __s.name; } catch (eCL3) { __sn = ""; }
+                if (__sn === __c0) { __hasFirst = true; break; }
+            }
+        } catch (eCL0) { __hasFirst = false; }
+
+        if (!__hasFirst) {
+            logs.push("    （根合成里没有「" + __c0 + "」这一层，当作文档名跳过）");
             chain = chain.slice(1);
+        } else {
+            logs.push("    （根合成里有「" + __c0 + "」，照样走进去）");
         }
     }
 
@@ -1027,7 +1050,7 @@ function AE_listEffects(L) {
  *   （不抛错、不返回、无弹窗，报告停在那一行）。为免它拖死整轮流程，
  *   这里留一个开关；如果你只想先把"复制 + 遮罩"跑完，把 AE_TRY_FX 改成 false。
  */
-var AE_TRY_FX = true;
+var AE_TRY_FX = false;   /* ★ 先关掉：图层样式在 AE 里会把脚本打断（见报告 18:40） */
 
 /* ★★ 是否尝试「用菜单命令加真正的图层样式」★★
  * 默认【关】。原因（用户目视确认 + 报告）：
