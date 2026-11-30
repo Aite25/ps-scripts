@@ -1691,9 +1691,17 @@ function AE_findFxTargetByChain(chain, nm) {
         return null;
     }
 
+    /* ★ containerChain 的最后一段有时【就是目标文件夹自己】（PSD 里文件夹本来就在
+       那条路径上），有时是它的父级 —— 实测两种都存在：
+         星星      链 ["埃塔-精一","星星"]，目标「星星」 -> 最后一段 == 目标，容器取前面
+         装饰-光点 链 ["埃塔-精一","背景"]，目标「装饰-光点」 -> 最后一段 != 目标，容器就是它
+       不判断的话会把「星星」当成容器再往里钻一层，加到星星合成内部那个同名层上。 */
+    var walk = chain.slice(0);
+    if (walk.length > 0 && walk[walk.length - 1] === nm) walk.pop();
+
     var cur = root;
-    for (var i = 0; i < chain.length; i++) {
-        var lay = findBySourceName(cur, chain[i]);
+    for (var i = 0; i < walk.length; i++) {
+        var lay = findBySourceName(cur, walk[i]);
         if (!lay) {
             /* chain[0] 有时候是"文档名"而不是合成名，这时跳过它继续 */
             if (i === 0) continue;
@@ -1720,7 +1728,7 @@ function AE_findFxTargetByChain(chain, nm) {
     return {
         comp: cur,
         layer: hit,
-        how: "按 containerChain 精确定位（" + chain.join(" → ") + " → " + nm + "，" +
+        how: "按 containerChain 精确定位（" + walk.join(" → ") + " → " + nm + "，" +
              "共 " + cur.numLayers + " 层的容器里找到）"
     };
 }
