@@ -2110,18 +2110,60 @@ function AE_Apply(data, f) {
                 var srcName = AE_S(one.name, "");
                 var origName = AE_S(one.originalName, AE_S(one.sourceName, srcName));
                 var nl = AE_copyOneIntoComp(srcComp, srcName, origName, targetComp, report);
-                if (nl) { nCopy++; madeNames.push(origName); madeLayers.push(nl); } else nSkip++;
+                if (nl) {
+                    nCopy++; madeNames.push(origName); madeLayers.push(nl);
+
+                    /* ★★★ 套上原层的不透明度 ★★★
+                     *   以前引擎里【根本没有】设 opacity 的代码，
+                     *   所以 PS 里 52% 的剪贴层到 AE 里变成 100%，画面就差很多。
+                     *   JSON 的每个 copy 都带 sourceOpacity（0-100）。 */
+                    var __op = (one.sourceOpacity === undefined || one.sourceOpacity === null)
+                               ? null : Number(one.sourceOpacity);
+                    if (__op !== null && !isNaN(__op) && __op >= 0 && __op <= 100) {
+                        try {
+                            nl.opacity = __op;
+                            var __opBack = nl.opacity;
+                            report.push("    ✔ 不透明度 = " + (Math.round(__opBack * 10) / 10) + "（" + origName + "）" +
+                                        (Math.abs(__opBack - __op) < 0.5 ? "" : "　★ 回读对不上：" + __op));
+                        } catch (eOp) {
+                            report.push("    ⚠ 设不透明度失败（" + origName + "）：" + eOp);
+                        }
+                    }
+
+                    /* ★★★ 套上原层的混合模式 ★★★
+                     *   JSON 里是字符串 "BlendMode.MULTIPLY"，AE 要的是枚举 BlendingMode.MULTIPLY。
+                     *   同样：以前完全没处理，所以 MULTIPLY 全丢了。 */
+                    var __bmStr = "" + (one.sourceBlendMode || "");
+                    if (__bmStr) {
+                        var __bmShort = __bmStr.replace(/^BlendMode\./, "");
+                        var __bmVal = null;
+                        try { __bmVal = BlendingMode[__bmShort]; } catch (eBm0) { __bmVal = null; }
+                        if (__bmVal === null || __bmVal === undefined) {
+                            report.push("    ⚠ 认不出混合模式「" + __bmStr + "」（" + origName + "），保持默认");
+                        } else if (__bmShort !== "NORMAL") {
+                            try {
+                                nl.blendMode = __bmVal;
+                                report.push("    ✔ 混合模式 = " + __bmShort + "（" + origName + "）");
+                            } catch (eBm1) {
+                                report.push("    ⚠ 设混合模式失败（" + origName + "）：" + eBm1);
+                            }
+                        }
+                    }
+                } else nSkip++;
             }
-            /* ★ 再按 orderTopDown【倒序】逐个移到最上面：
-                 这样 orderTopDown=0 的那一层最终会在最上面，顺序和 PS/JSON 一致。
-                 （先移最下面那个 → 最后移最上面那个） */
+            /* ★★★ 摆放：插到【文件夹层正上方】，而不是一律移到最顶 ★★★
+             *   以前是统一 moveToBeginning()，结果永远落在 index=1，
+             *   而 JSON 算出来的是 index=3（文件夹上面还有「图层 22」）—— 位置全错。
+             *   正确做法：用 moveBefore(folderLayer) 把副本插到文件夹层上方；
+             *   按 orderTopDown【从大到小】依次插入（最后插的在最上面），
+             *   最终顺序就和 PS/JSON 一致。
+             *   moveBefore 不支持时退回 moveToBeginning（至少不丢层）。 */
             try {
                 var order = [];
                 for (var oc = 0; oc < copies.length; oc++) {
                     var oi = AE_N(copies[oc].orderTopDown, oc);
                     order.push({ i: oc, o: oi });
                 }
-                /* 按 orderTopDown 从大到小排（= 从最下面到最上面） */
                 for (var oa = 0; oa < order.length; oa++) {
                     for (var ob = oa + 1; ob < order.length; ob++) {
                         if (order[ob].o > order[oa].o) { var tmpO = order[oa]; order[oa] = order[ob]; order[ob] = tmpO; }
@@ -2129,10 +2171,21 @@ function AE_Apply(data, f) {
                 }
                 for (var ok = 0; ok < order.length; ok++) {
                     var ly = madeLayers[order[ok].i];
-                    if (ly && ly.index !== 1) ly.moveToBeginning();
+                    if (!ly) continue;
+                    var placed = false;
+                    try {
+                        if (typeof ly.moveBefore === "function" && folderLayer) {
+                            ly.moveBefore(folderLayer);
+                            placed = true;
+                        }
+                    } catch (eMvB) { placed = false; }
+                    if (!placed) {
+                        try { if (ly.index !== 1) ly.moveToBeginning(); } catch (eMvT) {}
+                    }
                 }
                 for (var om = 0; om < madeLayers.length; om++) {
-                    if (madeLayers[om]) report.push("  ✔ 「" + madeLayers[om].name + "」最终 index=" + madeLayers[om].index);
+                    if (madeLayers[om]) report.push("  ✔ 「" + madeLayers[om].name + "」最终 index=" + madeLayers[om].index +
+                                                    "（文件夹层 index=" + (folderLayer ? folderLayer.index : "?") + "）");
                 }
             } catch (eOrd) { report.push("  ⚠ 摆放顺序时出错：" + eOrd); }
 
