@@ -141,45 +141,233 @@ function AE_mkReport() {
     };
 }
 
-function AEHandoffRun() {
-    var jsonPath = "";
-    try { jsonPath = $.global.AE_HANDOFF_JSON || ""; } catch (e0) {}
-    var f = null;
-    if (jsonPath) f = File(jsonPath);
-    else f = File.openDialog("选择 ps 07 生成的 _ae.json", "*.json");
-
-    /* ★ 一拿到 JSON 就建报告文件，后面边跑边写 —— 中途失败也能留下线索 */
-    if (f && f.exists) AE_rptOpen(f);
-    else AE_rptOpen(null);
-
-    if (!f || !f.exists) {
-        AE_rptWrite("★ 没有选择 / 找不到 JSON：" + jsonPath);
-        AE_rptClose();
-        if (!($.global.AE_HANDOFF_QUIET)) { alert("没有选择/找不到 JSON：" + jsonPath); }
-        return;
-    }
-
-    var data;
-    try { data = AE_ReadJson(f); }
-    catch (eR) {
-        AE_rptWrite("★ 读 JSON 失败：" + eR);
-        AE_rptClose();
-        if (!($.global.AE_HANDOFF_QUIET)) { alert("读 JSON 失败：" + eR + "\n\n" + (f ? f.fsName : "")); }
-        return;
-    }
-
-    AE_rptWrite("JSON 读取成功，开始应用。");
-    AE_rptWrite("");
-    try { AE_Apply(data, f); }
-    catch (eAll) {
-        AE_rptWrite("");
-        AE_rptWrite("★★ AE_Apply 整体出错：" + eAll);
-        try { AE_rptWrite("   （行 " + eAll.line + "）"); } catch (e2) {}
-    }
-    AE_rptWrite("");
-    AE_rptWrite("报告结束。" + (AE_RPT.path ? ("　文件：" + AE_RPT.path) : ""));
-    AE_rptClose();
+/* ==========================================================================
+ * ★ 从工程里读出 JSON 路径（ps 07 写进镜像根的隐藏文字层「__AE_JSON」）
+ * --------------------------------------------------------------------------
+ * 为什么用文字层：图层名有长度限制，完整路径常常上百字符；文字层的
+ *   textItem.contents 没有这个限制，而且 PS 文字层导入 AE 后仍是文字层，
+ *   脚本能直接读 textDocument.text。
+ *
+ * 找不到就返回 null，调用方再弹"选择 _ae.json"的对话框。
+ * ========================================================================== */
+function AE_textOf(layer) {
+    if (!layer) return "";
+    var td = null;
+    try { td = layer.property("ADBE Text Properties").property("ADBE Text Document").value; }
+    catch (e0) { return ""; }
+    if (!td) return "";
+    try {
+        var t = "" + td.text;
+        return t;
+    } catch (e1) {}
+    try { return "" + td; } catch (e2) {}
+    return "";
 }
+
+function AE_findJsonInProject(report) {
+    var hit = null;
+    var LIMIT = 4000, visits = 0;
+    (function rec(f, depth) {
+        if (hit || depth > 20) return;
+        for (var i = 1; i <= f.numItems && !hit; i++) {
+            var it = f.item(i);
+            if (it instanceof FolderItem) { rec(it, depth + 1); continue; }
+            if (!(it instanceof CompItem)) continue;
+            for (var k = 1; k <= it.numLayers; k++) {
+                if (visits++ > LIMIT) return;
+                var L = null;
+                try { L = it.layer(k); } catch (e0) { continue; }
+                var nm = "";
+                try { nm = "" + L.name; } catch (e1) { continue; }
+                if (nm.indexOf("__AE_JSON") !== 0) continue;
+                var txt = AE_textOf(L);
+                if (!txt) continue;
+                /* 文字里可能带换行/空白，取第一个像路径的东西 */
+                txt = ("" + txt).replace(/^\s+|\s+$/g, "");
+                var nl = txt.indexOf("\n");
+                if (nl > 0) txt = txt.substring(0, nl);
+                txt = txt.replace(/^\s+|\s+$/g, "");
+                if (!txt) continue;
+                var ff = null;
+                try { ff = File(txt); } catch (e2) { ff = null; }
+                if (ff && ff.exists) {
+                    hit = { file: ff, how: "工程里的「" + nm + "」文字层（合成「" + it.name + "」）" };
+                    if (report) report.push("  ✔ 从工程里读到 JSON 路径：" + txt);
+                    return;
+                }
+                if (report) report.push("  · 「" + nm + "」里写的路径不存在：" + txt);
+            }
+        }
+    })(app.project.rootFolder, 0);
+    if (!hit && report) report.push("  · 工程里没有找到「__AE_JSON」文字层（或里面路径无效）");
+    return hit;
+}
+
+/* ★ 从工程里收集所有「__AE_JSON」文字层 —— 一个 PSD 一份 JSON，可能有多份 */
+function AE_findAllJsonInProject(report) {
+    var out = [];
+    var seen = {};
+    var LIMIT = 8000, visits = 0;
+    (function rec(f, depth) {
+        if (depth > 20) return;
+        for (var i = 1; i <= f.numItems; i++) {
+            var it = f.item(i);
+            if (it instanceof FolderItem) { rec(it, depth + 1); continue; }
+            if (!(it instanceof CompItem)) continue;
+            for (var k = 1; k <= it.numLayers; k++) {
+                if (visits++ > LIMIT) return;
+                var L = null;
+                try { L = it.layer(k); } catch (e0) { continue; }
+                var nm = "";
+                try { nm = "" + L.name; } catch (e1) { continue; }
+                if (nm.indexOf("__AE_JSON") !== 0) continue;
+                var txt = AE_textOf(L);
+                if (!txt) continue;
+                txt = ("" + txt).replace(/^\s+|\s+$/g, "");
+                var nl = txt.indexOf("\n");
+                if (nl > 0) txt = txt.substring(0, nl);
+                txt = txt.replace(/^\s+|\s+$/g, "");
+                if (!txt || seen[txt]) continue;
+                seen[txt] = 1;
+                var ff = null;
+                try { ff = File(txt); } catch (e2) { ff = null; }
+                if (ff && ff.exists) {
+                    out.push({ file: ff, how: "工程里的「" + nm + "」文字层（合成「" + it.name + "」）" });
+                } else {
+                    if (report) report.push("  · 文字层「" + nm + "」里的路径不存在：" + txt);
+                }
+            }
+        }
+    })(app.project.rootFolder, 0);
+    return out;
+}
+
+function AEHandoffRun() {
+    var quiet = false;
+    try { quiet = !!$.global.AE_HANDOFF_QUIET; } catch (e0) {}
+
+    var explicit = "";
+    try { explicit = $.global.AE_HANDOFF_JSON || ""; } catch (e1) {}
+
+    /* ---- 收集要跑的 JSON ---- */
+    var jobs = [];
+    if (explicit) {
+        jobs.push({ file: File(explicit), how: "外部指定" });
+    } else {
+        var found = [];
+        try { found = AE_findAllJsonInProject(null) || []; } catch (ePj) { found = []; }
+        if (found.length > 0) {
+            for (var i2 = 0; i2 < found.length; i2++) jobs.push(found[i2]);
+        } else {
+            var fPick = File.openDialog("选择 ps 07 生成的 _ae.json（工程里没找到 __AE_JSON 文字层）", "*.json");
+            if (fPick) jobs.push({ file: fPick, how: "手动选择" });
+        }
+    }
+
+    /* ---- 只保留真的存在的 ---- */
+    var real = [];
+    for (var j = 0; j < jobs.length; j++) {
+        if (jobs[j].file && jobs[j].file.exists) real.push(jobs[j]);
+    }
+
+    if (real.length === 0) {
+        AE_rptOpen(null);
+        AE_rptWrite("★ 没有可用的 JSON");
+        AE_rptWrite("  工程里没找到 __AE_JSON 文字层，也没有手动选择文件。");
+        AE_rptClose();
+        if (!quiet) {
+            alert("没有可用的 JSON。\n\n" +
+                  "请确认 PSD 是用 ps 07 处理过的 —— 它会往 __AE_结构 里写一个\n" +
+                  "名叫 __AE_JSON 的隐藏文字层，里面是 _ae.json 的完整路径。");
+        }
+        return;
+    }
+
+    /* ---- 多份时先说一声 ---- */
+    if (real.length > 1 && !quiet) {
+        var listTxt = "";
+        for (var k1 = 0; k1 < real.length; k1++) listTxt += "\n  " + (k1 + 1) + ". " + AE_baseNameOf(real[k1].file.fsName);
+        alert("工程里发现 " + real.length + " 个 JSON，将依次执行：\n" + listTxt);
+    }
+
+    /* ★★★ 样式命令闸门：整批只做一次（不能每个 JSON 弹一次） ★★★
+     * 取消 = 一份都不跑，工程保持原样。 */
+    if (AE_TRY_FX) {
+        AE_rptOpen(real[0].file);
+        var gateRep = { push: function (s) { try { AE_rptWrite(s); } catch (eG) {} } };
+        var gateOK = true;
+        try { gateOK = AE_warmupGate(gateRep); } catch (eGate) { gateOK = true; }
+        AE_rptClose();
+        if (!gateOK) {
+            if (!quiet) {
+                alert("已取消：本次没有做任何修改。\n\n" +
+                      "需要的话，先在 AE 里随便给一层加一次图层样式（加完可删），再重跑。");
+            }
+            return;
+        }
+    }
+
+    /* ---- 依次执行 ---- */
+    var okJobs = [], failJobs = [];
+    for (var m = 0; m < real.length; m++) {
+        var f = real[m].file;
+        try { AE_rptOpen(f); } catch (eO) {}
+        try {
+            AE_rptWrite("JSON 来源：" + real[m].how);
+            if (real.length > 1) AE_rptWrite("（本批共 " + real.length + " 份，这是第 " + (m + 1) + " 份）");
+            AE_rptWrite("");
+        } catch (eW0) {}
+
+        var data = null;
+        try { data = AE_ReadJson(f); }
+        catch (eR) {
+            try { AE_rptWrite("★ 读 JSON 失败：" + eR); } catch (eR2) {}
+            try { AE_rptClose(); } catch (eR3) {}
+            failJobs.push({ file: f, why: "读 JSON 失败：" + eR });
+            continue;
+        }
+
+        try { AE_rptWrite("JSON 读取成功，开始应用。"); AE_rptWrite(""); } catch (eW1) {}
+        try {
+            AE_Apply(data, f);
+            okJobs.push({ file: f });
+        } catch (eAll) {
+            try {
+                AE_rptWrite("");
+                AE_rptWrite("★★ AE_Apply 整体出错：" + eAll);
+                try { AE_rptWrite("   （行 " + eAll.line + "）"); } catch (e3) {}
+            } catch (eW2) {}
+            failJobs.push({ file: f, why: "AE_Apply 出错：" + eAll });
+        }
+        try {
+            AE_rptWrite("");
+            AE_rptWrite("报告结束。" + (AE_RPT.path ? ("　文件：" + AE_RPT.path) : ""));
+        } catch (eW3) {}
+        try { AE_rptClose(); } catch (eC) {}
+    }
+
+    /* ---- 收尾汇总 ---- */
+    if (!quiet) {
+        var msg = "ae 08 完成：" + okJobs.length + " 份成功" +
+                  (failJobs.length ? ("，" + failJobs.length + " 份失败") : "") + "。\n";
+        for (var o1 = 0; o1 < okJobs.length; o1++) msg += "\n✔ " + AE_baseNameOf(okJobs[o1].file.fsName);
+        for (var o2 = 0; o2 < failJobs.length; o2++) {
+            msg += "\n✘ " + AE_baseNameOf(failJobs[o2].file.fsName) + "\n   " + failJobs[o2].why;
+        }
+        if (real.length > 1) msg += "\n\n（每份的报告在各自 JSON 同目录下）";
+        try { alert(msg); } catch (eA) {}
+    }
+}
+
+/* 取文件名（不含目录），用于提示 */
+function AE_baseNameOf(p) {
+    var s = "" + p;
+    var i1 = s.lastIndexOf("/");
+    var i2 = s.lastIndexOf("\\");
+    var i = (i1 > i2 ? i1 : i2);
+    return (i >= 0 ? s.substring(i + 1) : s);
+}
+
 
 /* ===================== 小工具 ===================== */
 function AE_has(o, k) { try { return o[k] !== undefined && o[k] !== null; } catch (e) { return false; } }
@@ -2268,18 +2456,12 @@ function AE_Apply(data, f) {
     /* ★★★ 样式命令闸门：放在【任何图层操作之前、撤销组之前】★★★
      * 自检不过就问用户：强行执行 / 取消。
      * 取消 = 直接 return，一行都不改（工程保持原样）。 */
-    if (AE_TRY_FX) {
-        var __gateOK = true;
-        try { __gateOK = AE_warmupGate(report); } catch (eGate) { __gateOK = true; }
-        if (!__gateOK) {
-            L2("");
-            L2("★★ 用户选择取消：本次没有做任何修改，工程保持原样。");
-            report.push("");
-            report.push("★★ 已取消：本次没有做任何修改。");
-            report.push("   → 需要的话，先在 AE 里随便给一层加一次图层样式，再重跑。");
-            return;
-        }
-    }
+    /* ★ 样式命令闸门已经挪到 AEHandoffRun（整批只弹一次），这里不再判断。 */
+
+    /* ★ 每跑一份 JSON 都要清空样式队列 —— 否则上一份的任务会串到这一份来。 */
+    AE_STYLE_TASKS = [];
+    AE_FX_EYE_OFF = 0;
+    try { AE_MENU_DUMPED = false; } catch (eMD) {}
 
     /* ★ 整个操作包进【一个】撤销组 */
     var undoOpened = false;

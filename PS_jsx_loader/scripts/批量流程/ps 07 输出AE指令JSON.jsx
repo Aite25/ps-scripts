@@ -1652,6 +1652,39 @@ try {
                 destPath = "(写失败：" + cleanMsg("" + eW) + ")";
             }
 
+            /* ★★★ 把 JSON 的完整路径写进镜像根里的一个【隐藏文字层】 ★★★
+             * 目的：AE 导入 PSD 后，ae08 能自己从这个层里读到 JSON 路径，
+             *       不用再弹"选择 _ae.json"的对话框。
+             *
+             * 为什么用【文字层】而不是图层名：
+             *   · 图层名有长度限制（这个仓库里踩过），而完整路径经常上百字符；
+             *   · 文字层的 textItem.contents 没有这个限制（几万字符都行）；
+             *   · PS 的文字层导入 AE 后仍然是【文字层】，脚本可以直接读
+             *     layer.property("ADBE Text Properties").property("ADBE Text Document").value.text
+             *   · 眼睛关掉（visible = false），不影响画面，也不会被当成素材层。
+             * 放在 __AE_结构（镜像根）里，不干扰任何真实图层的结构。 */
+            if (destPath && destPath.charAt(0) !== "(") {
+                try {
+                    /* ★ 放哪儿：优先镜像根（__AE_结构），没有就放文档顶层。
+                       镜像根只在"有剪贴段"时才建，所以不能只依赖它 ——
+                       否则没有剪贴段的 PSD 就没有这个文字层。
+                       ae08 是全工程按层名扫的，放哪儿都能找到。 */
+                    var __host = MIRROR_ROOT ? MIRROR_ROOT : DOC;
+                    var __jl = __host.artLayers.add();
+                    __jl.name = "__AE_JSON";
+                    __jl.kind = LayerKind.TEXT;
+                    __jl.textItem.contents = destPath;
+                    try { __jl.textItem.size = 6; } catch (eSz) {}
+                    __jl.visible = false;
+                    R.notes.push("已把 JSON 路径写进隐藏文字层「__AE_JSON」（" + (MIRROR_ROOT ? "镜像根" : "文档顶层") + "）：" + destPath);
+                    plog("已写 JSON 路径到隐藏文字层「__AE_JSON」（" + destPath.length + " 字符）");
+                } catch (eJl) {
+                    plog("★ 写 JSON 路径文字层失败：" + cleanMsg("" + eJl));
+                }
+            } else {
+                plog("（跳过写 JSON 路径：JSON 没写成功）");
+            }
+
             plog("");
             plog("========== 汇总 ==========");
             if (R.abort) plog("⚠ 被中止（只处理了一部分）");
