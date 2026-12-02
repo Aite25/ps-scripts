@@ -1057,54 +1057,58 @@ function collectFolderStyles(chain, targetId, targetName, logOut) {
     return out;
 }
 
+/* ★ 递归删除"名字以指定前缀开头"的图层/组，返回被删掉的名字列表。
+ * 用于清理本脚本自己的产物（__AE_结构 / __AE_jsonCopies / __probe_ / __AE_JSON）。
+ * 注意：容器既可以是 Document 也可以是 LayerSet，两者都有 .layers。 */
+function sweepMyArtifacts(container, prefixes) {
+    var removed = [];
+    function startsWith(s, p) { return (s.length >= p.length && s.substring(0, p.length) === p); }
+    function match(nm) {
+        for (var p = 0; p < prefixes.length; p++) { if (startsWith(nm, prefixes[p])) return prefixes[p]; }
+        return "";
+    }
+    function walk(c, depth) {
+        if (depth > 20) return;
+        var arr = null;
+        try { arr = c.layers; } catch (e0) { return; }
+        if (!arr) return;
+        for (var i = arr.length - 1; i >= 0; i--) {
+            var L = null;
+            try { L = arr[i]; } catch (e1) { continue; }
+            var nm = "";
+            try { nm = safeName(L); } catch (e2) { nm = ""; }
+            if (match(nm)) {
+                try { L.remove(); removed.push(nm); continue; }
+                catch (e3) { try { L.visible = false; } catch (e4) {}; removed.push(nm + "（删不掉，已关灯）"); continue; }
+            }
+            var isSet = false;
+            try { isSet = (L.typename === "LayerSet"); } catch (e5) { isSet = false; }
+            if (isSet) walk(L, depth + 1);
+        }
+    }
+    walk(container, 0);
+    return removed;
+}
+
 function doWorkInner() {
+
     if (!DOC) DOC = app.activeDocument;
     /* ★ 这两个是模块级变量（启动块也要读），每次跑都要清一次，
        否则同一进程里跑第二遍会累积上一次的记录。 */
     MIRROR_ROOT = null;
     mirrorCreatedLog = [];
     var t0 = nowMs();
-
-    /* ★★ 开头：清掉上一次跑 07 留下的东西（重复跑不会累积垃圾）★★
-       要清理的（都只删【空的】或【名字明确是本脚本产物】的）：
-         · __AE_结构        （镜像根，上次留下的）
-         · __AE_jsonCopies  （中转文件夹，上次留下的）
-         · __probe_*        （诊断探针留下的测试文件夹）
-       安全规则：
-         · 只处理【文档根级】的（不深入文件夹，免得误删用户的东西）
- *          · __AE_结构 / __AE_jsonCopies 一律删（名字就是本脚本产物；
- *            以前只删"空的"，重跑一次就多出一个 __AE_结构）
-         · __probe_* 一律删（名字就是探针专用）
-         · 顺序：从后往前删，避免数组下标错位 */
+    /* ★★★ 开头清理：全文档【递归】扫，按【名字前缀】删本脚本的产物 ★★★
+     * 为什么改成递归 + 前缀（2026-12-02 实测）：
+     *   原来的写法只扫【文档顶层】、而且要求名字完全相等。
+     *   但这个文档有【画板】，上一轮的 __AE_结构 可能不在顶层（或在别的组里），
+     *   于是清理扫不到 -> 又新建一个 -> 文档里出现两个 __AE_结构、
+     *   两个里面的 __AE_JSON 路径文字层（用户看到"两个 JSON 路径文字层"）。
+     * 现在的规则：只要名字以这些前缀开头，无论在哪一层，一律删。
+     *   __AE_结构 / __AE_jsonCopies / __probe_ / __AE_JSON
+     * 这些都是本脚本/探针的专用名字，用户不会拿来命名自己的图层。 */
     try {
-        var rootArr0 = DOC.layers;
-        var cleaned = [];
-        for (var ci0 = rootArr0.length - 1; ci0 >= 0; ci0--) {
-            var L0 = rootArr0[ci0];
-            var n0 = safeName(L0);
-            /* ★ __AE_JSON 是本脚本写的路径文字层。它可能是【artLayer 而不是组】，
-               所以不能只按组筛 —— 以前只扫组，导致"没有镜像根"的 PSD 每跑一次
-               就在文档顶层多一个 __AE_JSON 文字层（累积冗余，2026-12-02 发现）。 */
-            var isJsonTag = (n0 === "__AE_JSON" || (n0.length >= 9 && n0.substring(0, 9) === "__AE_JSON"));
-            if (!isGroup(L0) && !isJsonTag) continue;
-            var isProbe = (n0.length >= 8 && n0.substring(0, 8) === "__probe_");
-            var isMine = (n0 === MIRROR_NAME || n0 === "__AE_jsonCopies" || isJsonTag);
-            if (!isProbe && !isMine) continue;
-            var cnt0 = -1;
-            try { cnt0 = L0.layers.length; } catch (eC0) { cnt0 = -1; }
-            /* ★ 本脚本自己的产物（__AE_结构 / __AE_jsonCopies）无条件删 ——
-               以前是"空了才删"，但那两个跑完一定有内容，于是重跑会在文档里
-               再叠一个 __AE_结构（实测出现了两个，AE 端也会因此定位混乱）。 */
-            if (isProbe || isMine) {
-                try { L0.remove(); cleaned.push(n0); } catch (eR0) {
-                    try { L0.visible = false; } catch (eV0) {}
-                    cleaned.push(n0 + "（删不掉，已关灯）");
-                }
-            } else {
-                try { L0.visible = false; } catch (eV1) {}
-                cleaned.push(n0 + "（里面有 " + cnt0 + " 层，保留并关灯）");
-            }
-        }
+        var cleaned = sweepMyArtifacts(DOC, ["__AE_结构", "__AE_jsonCopies", "__probe_", "__AE_JSON"]);
         if (cleaned.length > 0) R.notes.push("开头清理上次遗留：" + cleaned.join("；"));
     } catch (eClean0) { R.notes.push("开头清理出错：" + cleanMsg("" + eClean0)); }
 
@@ -1735,6 +1739,10 @@ try {
                        镜像根只在"有剪贴段"时才建，所以不能只依赖它 ——
                        否则没有剪贴段的 PSD 就没有这个文字层。
                        ae08 是全工程按层名扫的，放哪儿都能找到。 */
+                    /* ★ 兜底：建之前把全文档里所有 __AE_JSON* 层清掉，保证最终只有一份。
+                       上一轮如果留下过（例如旧的 __AE_结构 不在顶层、开头清理扫不到），
+                       这里再清一次，避免出现"两个 JSON 路径文字层"。 */
+                    try { sweepMyArtifacts(DOC, ["__AE_JSON"]); } catch (eSweep) {}
                     var __host = MIRROR_ROOT ? MIRROR_ROOT : DOC;
                     var __jl = __host.artLayers.add();
                     __jl.name = "__AE_JSON";
