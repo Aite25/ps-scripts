@@ -578,6 +578,20 @@ function AE_listLayerNames(comp, max) {
  *           名字必须是 "<文件夹名> mask" 或 "<文件夹名> mask N"
  *   · 遮罩再加一份"已用"登记，兜底查找时跳过已经配给别组的
  * ------------------------------------------------------------------------- */
+/* ★★★ 跨【同名合成】收集文件夹实例 ★★★
+ * 2026-12-02 事故（埃芒加德-精二）：PSD 的「背景」下面有 3 个都叫「主构成线」的组，
+ *   每个里面各有 1~2 个「组 2」，一共 5 个。
+ *   JSON 里 5 个 op 的 target.id 各不相同（265/257/236/223/215），
+ *   但 path 和 containerChain 是【按名字拼的】，5 个完全一样。
+ *   AE 侧按名字走：从根合成走 chain 的最后一段「主构成线」时只认【第一个】同名合成
+ *   -> 5 个 op 全落在同一个合成里 -> 另外两个合成里的「组 2」永远配不到遮罩。
+ *
+ * 做法：走 chain 时最后一段【不取第一个】，而是把父容器里所有同名合成全收集起来，
+ *       再在每一个里找目标文件夹层，按文档顺序排成实例表：
+ *         [背景/主构成线#1 的 组 2, 组 2, 主构成线#2 的 组 2, ...]
+ *       op 按出现次序取第 N 个即可（PS 的 scanDoc 和 AE 的层序都是从上到下，顺序一致）。
+ * ------------------------------------------------------------------------- */
+var AE_FOLDER_INST = {};  /* key = chain键|名字 -> [{comp, layer}, ...] */
 var AE_MASK_INST = {};   /* key = 容器键|文件夹名 -> 已用掉几个同名文件夹 */
 var AE_MASK_USED = {};   /* key = 合成id|遮罩层名 -> 1 表示已经配出去了 */
 
@@ -612,6 +626,64 @@ function AE_isMaskForName(maskName, folderName) {
     var rest = maskName.substring(base.length);
     /* 只接受 " 2"、" 3" 这种带空格的序号后缀，避免把「组 2 maskxxx」误认 */
     return (rest.length === 0 || rest.charAt(0) === " ");
+}
+
+function AE_collectFolderInstances(chain, nm, report) {
+    var out = [];
+    if (!chain || chain.length === 0) return out;
+    var root = null;
+    try { root = AE_findRootComp(); } catch (e0) {}
+    if (!root) return out;
+
+    /* 先用 chain 去掉最后一段，走到"父容器"（那一段可能只有一个，没有歧义） */
+    var parentChain = chain.slice(0, chain.length - 1);
+    var cur = root;
+    for (var i = 0; i < parentChain.length; i++) {
+        var nxt = null;
+        for (var k = 1; k <= cur.numLayers; k++) {
+            var L = null;
+            try { L = cur.layer(k); } catch (e1) { continue; }
+            var s = null;
+            try { s = L.source; } catch (e2) { continue; }
+            if (!(s instanceof CompItem)) continue;
+            var sn = "";
+            try { sn = "" + s.name; } catch (e3) { continue; }
+            if (sn === parentChain[i]) { nxt = s; break; }
+        }
+        if (!nxt) return out;
+        cur = nxt;
+    }
+
+    /* 父容器里所有"源名 == chain 最后一段"的层（可能是好几个同名合成） */
+    var lastName = chain[chain.length - 1];
+    var comps = [];
+    for (var q = 1; q <= cur.numLayers; q++) {
+        var L2 = null;
+        try { L2 = cur.layer(q); } catch (e4) { continue; }
+        var s2 = null;
+        try { s2 = L2.source; } catch (e5) { continue; }
+        if (!(s2 instanceof CompItem)) continue;
+        var sn2 = "";
+        try { sn2 = "" + s2.name; } catch (e6) { continue; }
+        if (sn2 === lastName) comps.push(s2);
+    }
+    if (comps.length === 0) comps.push(cur);   /* 兜底：链末就是容器本身 */
+
+    /* 每个同名合成里，按层序收集目标文件夹层 */
+    for (var c = 0; c < comps.length; c++) {
+        var comp = comps[c];
+        for (var m = 1; m <= comp.numLayers; m++) {
+            var L3 = null;
+            try { L3 = comp.layer(m); } catch (e7) { continue; }
+            var ln = "";
+            try { ln = "" + L3.name; } catch (e8) { continue; }
+            if (ln === nm) out.push({ comp: comp, layer: L3 });
+        }
+    }
+    if (report) {
+        report.push("    实例表：同名合成 " + comps.length + " 个，目标层共 " + out.length + " 个");
+    }
+    return out;
 }
 
 function AE_resolveFolderLayer(op, report, nm, instanceIdx) {
@@ -693,8 +765,32 @@ function AE_handleFolderMask(op, report) {
     } catch (eCK) { __chainKey = ""; }
     var __instIdx = AE_nextMaskInstance(__chainKey, nm);
 
-    /* ①②③ 定位合成与文件夹层（与 folderStyles 共用同一个解析器） */
-    var fl = AE_resolveFolderLayer(op, report, nm, __instIdx);
+    /* ★ 优先用"跨同名合成的实例表"：把「背景」下所有叫「主构成线」的合成里的
+       「组 2」按顺序排成一张表，第 N 个 op 取第 N 个实例。
+       这样即使 PSD 里有好几个同名组、JSON 的 path 撞车，也能一个一个配到。 */
+    var __instKey = __chainKey + "|" + nm;
+    var __instList = AE_FOLDER_INST[__instKey];
+    if (!__instList) {
+        try { __instList = AE_collectFolderInstances(op.containerChain, nm, report); }
+        catch (eIL) { __instList = []; }
+        AE_FOLDER_INST[__instKey] = __instList;
+    }
+    var fl = null;
+    if (__instList && __instIdx >= 0 && __instIdx < __instList.length) {
+        var __one = __instList[__instIdx];
+        fl = { comp: __one.comp, layer: __one.layer };
+        report.push("  按实例表定位：第 " + (__instIdx + 1) + "/" + __instList.length +
+                    " 个 -> 合成「" + __one.comp.name + "」第 " + __one.layer.index + " 层");
+    } else if (__instList && __instIdx >= __instList.length) {
+        report.push("  · 实例表只有 " + __instList.length + " 个，没有第 " + (__instIdx + 1) + " 个（JSON 的 op 比实际多），跳过");
+        return { ok: false, skip: true };
+    }
+
+    /* 实例表没覆盖到时，退回老的按链解析 */
+    if (!fl) {
+        /* ①②③ 定位合成与文件夹层（与 folderStyles 共用同一个解析器） */
+        fl = AE_resolveFolderLayer(op, report, nm, __instIdx);
+    }
     if (!fl.layer) return { ok: false, skip: true };
     var comp = fl.comp;
     var folderLayer = fl.layer;
@@ -2448,7 +2544,7 @@ function AE_Apply(data, f) {
     AE_STYLE_TASKS = [];
     AE_FX_EYE_OFF = 0;
     /* ★ 同名实例计数器 / 遮罩使用登记，每份 JSON 都要清（否则上一份的序号会串过来） */
-    try { AE_MASK_INST = {}; AE_MASK_USED = {}; } catch (eMI) {}
+    try { AE_MASK_INST = {}; AE_MASK_USED = {}; AE_FOLDER_INST = {}; } catch (eMI) {}
     try { AE_MENU_DUMPED = false; } catch (eMD) {}
 
     /* ★ 整个操作包进【一个】撤销组 */
