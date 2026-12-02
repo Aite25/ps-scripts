@@ -566,7 +566,55 @@ function AE_listLayerNames(comp, max) {
 /* ★★ 共用：按 containerChain 定位到"包含某文件夹那一层"的合成与那一层 ★★
  * 返回 { comp, layer, logs } 或 { comp: null, layer: null, logs }
  * 供 folderMask / folderStyles 两种 op 共用。 */
-function AE_resolveFolderLayer(op, report, nm) {
+/* ★★★ 同名图层的"第几个实例"—— 解决 5 个「组 2」被当成同一个 ★★★
+ * 2026-12-02 事故：主构成线里有 5 个都叫「组 2」的文件夹，各自上方有一张
+ *   「组 2 mask N」遮罩。JSON 也正确记了 5 个 op、每个都列了 5 个遮罩候选名。
+ *   但 AE 侧是按【名字】找层的 —— 5 个 op 全找到同一个「组 2」、
+ *   同一张「组 2 mask 2」→ 遮罩 4/5 永远用不上，另外 4 组根本没配到遮罩。
+ *
+ * 修法：
+ *   · 文件夹：按"同名层里第 N 个"取（N = 该容器里同名层的出现次序，从 0 开始）
+ *   · 遮罩：优先取【文件夹层正上方那一层】（ps 06 就是紧贴文件夹上方放的），
+ *           名字必须是 "<文件夹名> mask" 或 "<文件夹名> mask N"
+ *   · 遮罩再加一份"已用"登记，兜底查找时跳过已经配给别组的
+ * ------------------------------------------------------------------------- */
+var AE_MASK_INST = {};   /* key = 容器键|文件夹名 -> 已用掉几个同名文件夹 */
+var AE_MASK_USED = {};   /* key = 合成id|遮罩层名 -> 1 表示已经配出去了 */
+
+function AE_nextMaskInstance(containerKey, nm) {
+    var k = containerKey + "|" + nm;
+    var v = AE_MASK_INST[k] || 0;
+    AE_MASK_INST[k] = v + 1;
+    return v;             /* 0 表示第一个 */
+}
+
+function AE_findLayerInCompByIndex(comp, name, idx) {
+    if (!comp || idx < 0) return null;
+    var seen = 0;
+    for (var i = 1; i <= comp.numLayers; i++) {
+        var L = null;
+        try { L = comp.layer(i); } catch (e0) { continue; }
+        var lname = "";
+        try { lname = "" + L.name; } catch (e1) { continue; }
+        if (lname !== name) continue;
+        if (seen === idx) return L;
+        seen++;
+    }
+    return null;
+}
+
+/* 这一层的名字是不是"名为 folderName 的文件夹"的遮罩黑白图 */
+function AE_isMaskForName(maskName, folderName) {
+    if (!maskName || !folderName) return false;
+    var base = folderName + " mask";
+    if (maskName === base) return true;
+    if (maskName.indexOf(base) !== 0) return false;
+    var rest = maskName.substring(base.length);
+    /* 只接受 " 2"、" 3" 这种带空格的序号后缀，避免把「组 2 maskxxx」误认 */
+    return (rest.length === 0 || rest.charAt(0) === " ");
+}
+
+function AE_resolveFolderLayer(op, report, nm, instanceIdx) {
     var tgt = op.target || op.folder || {};
     var path = AE_S(tgt.path, "");
     var chain = op.containerChain || (op.folder && op.folder.containerChain) || [];
@@ -587,7 +635,13 @@ function AE_resolveFolderLayer(op, report, nm) {
     if (!r.comp) { report.push("  ★ 定位目标合成失败"); return { comp: null, layer: null }; }
     report.push("  ✔ 目标合成 = 「" + r.comp.name + "」（" + r.comp.numLayers + " 层）");
 
-    var L = AE_findLayerInComp(r.comp, nm);
+    var L = null;
+    if (typeof instanceIdx === "number" && instanceIdx >= 0) {
+        L = AE_findLayerInCompByIndex(r.comp, nm, instanceIdx);
+        if (L) report.push("    同名层取第 " + (instanceIdx + 1) + " 个（index=" + L.index + "）");
+        else report.push("    · 没有第 " + (instanceIdx + 1) + " 个同名层，退回按名字取第一个");
+    }
+    if (!L) L = AE_findLayerInComp(r.comp, nm);
     if (!L) {
         report.push("  ★ 在「" + r.comp.name + "」里找不到文件夹层「" + nm + "」");
         report.push("    （该合成里的图层：" + AE_listLayerNames(r.comp, 24) + "）");
@@ -630,8 +684,17 @@ function AE_handleFolderMask(op, report) {
     report.push("  目标文件夹：「" + nm + "」" + (path ? ("　路径：" + path) : ""));
     if (!nm) { report.push("  ★ 记录里没有文件夹名，跳过"); return { ok: false, skip: true }; }
 
+    /* ★ 先算"这是该容器里第几个同名的文件夹"（从 0 开始），
+       5 个「组 2」靠它区分开，否则全被当成同一个层。 */
+    var __chainKey = "";
+    try {
+        var __ch = op.containerChain || [];
+        __chainKey = __ch.join("/");
+    } catch (eCK) { __chainKey = ""; }
+    var __instIdx = AE_nextMaskInstance(__chainKey, nm);
+
     /* ①②③ 定位合成与文件夹层（与 folderStyles 共用同一个解析器） */
-    var fl = AE_resolveFolderLayer(op, report, nm);
+    var fl = AE_resolveFolderLayer(op, report, nm, __instIdx);
     if (!fl.layer) return { ok: false, skip: true };
     var comp = fl.comp;
     var folderLayer = fl.layer;
@@ -641,9 +704,34 @@ function AE_handleFolderMask(op, report) {
     if (!cands.length) cands = [nm + " mask"];
     report.push("  蒙版图层候选：" + cands.join(" / "));
     var maskLayer = null, maskName = "";
+
+    /* ★★ 首选：文件夹层【正上方】那一层，名字是 "<文件夹名> mask…" ★★
+     * 这是唯一能准确配对的依据 —— ps 06 就是把遮罩紧贴文件夹上方放的。
+     * 不这样做的话，5 个「组 2」会全配到同一张遮罩上（2026-12-02 踩到）。 */
+    try {
+        if (folderLayer.index > 1) {
+            var __above = comp.layer(folderLayer.index - 1);
+            var __an = "";
+            try { __an = "" + __above.name; } catch (eAB) { __an = ""; }
+            var __usedKey0 = "" + comp.id + "|" + __an;
+            if (AE_isMaskForName(__an, nm) && !AE_MASK_USED[__usedKey0]) {
+                maskLayer = __above;
+                maskName = __an;
+                report.push("  ✔ 用【正上方那一层】当遮罩：" + __an);
+            } else if (__an) {
+                report.push("  · 正上方是「" + __an + "」，不是本文件夹的遮罩，改用候选查找");
+            }
+        }
+    } catch (eAbove) { report.push("  （看正上方那层出错：" + eAbove + "）"); }
+
+    /* 兜底：按候选名找，但跳过已经配给别组的遮罩 */
     for (var c = 0; c < cands.length && !maskLayer; c++) {
-        maskLayer = AE_findLayerInComp(comp, cands[c]);
-        if (maskLayer) maskName = cands[c];
+        var __try = AE_findLayerInComp(comp, cands[c]);
+        if (!__try) continue;
+        var __uk = "" + comp.id + "|" + cands[c];
+        if (AE_MASK_USED[__uk]) { report.push("    · 遮罩「" + cands[c] + "」已配给别的组，跳过"); continue; }
+        maskLayer = __try;
+        maskName = cands[c];
     }
     if (!maskLayer) {
         report.push("  ★ 在「" + comp.name + "」里找不到蒙版黑白图（ps 06 生成的那张）");
@@ -651,6 +739,7 @@ function AE_handleFolderMask(op, report) {
         report.push("    【请确认】① 跑过 ps 06 了吗　② ps 07 跑完后保存 PSD 并重新导入 AE 了吗");
         return { ok: false, skip: true };
     }
+    try { AE_MASK_USED["" + comp.id + "|" + maskName] = 1; } catch (eMU) {}
     report.push("  ✔ 找到蒙版黑白图「" + maskName + "」（index=" + maskLayer.index + "，眼睛=" +
                 ((function () { try { return maskLayer.enabled ? "开" : "关"; } catch (e) { return "?"; } })()) + "）");
 
@@ -2358,6 +2447,8 @@ function AE_Apply(data, f) {
     /* ★ 每跑一份 JSON 都要清空样式队列 —— 否则上一份的任务会串到这一份来。 */
     AE_STYLE_TASKS = [];
     AE_FX_EYE_OFF = 0;
+    /* ★ 同名实例计数器 / 遮罩使用登记，每份 JSON 都要清（否则上一份的序号会串过来） */
+    try { AE_MASK_INST = {}; AE_MASK_USED = {}; } catch (eMI) {}
     try { AE_MENU_DUMPED = false; } catch (eMD) {}
 
     /* ★ 整个操作包进【一个】撤销组 */
