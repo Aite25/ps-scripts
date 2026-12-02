@@ -24,6 +24,7 @@
  * ========================================================================== */
 
 (function () {
+#include "_共享 对比层.jsxinc"
 
 /* ==========================================================================
  * 一、JSON 序列化（ExtendScript 是 ES3，没有内置 JSON 对象）
@@ -300,6 +301,11 @@ function placeWindowOnHostScreen(w, isRunner) {
 }
 
 
+function stepMark(text) {
+    if (!batchOn()) return;
+    var f = File(Folder.temp + "/psjsx_step_result.txt");
+    if (f.open("w")) { try { f.writeln(text); } finally { f.close(); } }
+}
 function batchOn() { try { return ($.global.PSJSX_BATCH === true); } catch (e) { return false; } }
 
 function walk(container, fn) {
@@ -307,7 +313,8 @@ function walk(container, fn) {
     if (!arr) return;
     for (var i = 0; i < arr.length; i++) { fn(arr[i]); if (isGroup(arr[i])) walk(arr[i], fn); }
 }
-function byId(id) { var f = null; walk(DOC, function (L) { if (!f && getId(L) === id) f = L; }); return f; }
+function byId(id) { return lookupStepLayer(DOC, id, findLayerByWalk); }
+function findLayerByWalk(id) { var f = null; walk(DOC, function (L) { if (!f && getId(L) === id) f = L; }); return f; }
 function pathOf(L) {
     var parts = [], cur = L, guard = 0;
     try {
@@ -706,6 +713,14 @@ function repairClipState(items) {
         } catch (eW) { errMsg = cleanMsg("" + eW); }
         log.push("· 修复剪贴：「" + it.name + "」" + now + " -> " + (it.wasClip === true) +
                  (ok ? " ✔已修复" : (" ★修复失败" + (errMsg ? ("（" + errMsg + "）") : ""))));
+    }
+    // 修改 grouped 可能点亮原先隐藏的调整层；在整个剪贴段还原后再校验眼睛。
+    for (var j = 0; j < items.length; j++) {
+        var source = byId(items[j].id);
+        if (source && source.visible !== items[j].wasVisible) {
+            source.visible = items[j].wasVisible;
+            log.push("· 已还原原层可见性：" + items[j].name);
+        }
     }
     return log;
 }
@@ -1197,13 +1212,14 @@ function doWorkInner() {
         /* ★★ 复制前先记下这一段【所有剪贴层】的 grouped 状态 ★★
            探针实测：复制【紧贴文件夹的那一层】会把上面那些剪贴层的剪贴状态清掉
            （grouped true -> false）。所以复制完要按这份快照修回来。 */
-        var clipSnap = [];
+        var clipSnap = [], sourceEyes = {};
         for (var sq = 0; sq < seg.clipIds.length; sq++) {
             var sqL = byId(seg.clipIds[sq]);
             if (!sqL) continue;
             var sqClip = false;
             try { sqClip = (sqL.grouped === true); } catch (eSq) {}
-            clipSnap.push({ id: seg.clipIds[sq], name: safeName(sqL), wasClip: sqClip });
+            sourceEyes[seg.clipIds[sq]] = isVisible(sqL);
+            clipSnap.push({ id: seg.clipIds[sq], name: safeName(sqL), wasClip: sqClip, wasVisible: sourceEyes[seg.clipIds[sq]] });
         }
         /* 记录这一段的原始信息（AE 那边要"打开副本"，
            所以 JSON 里要写清：副本名、对应哪个文件夹、原来顺序是什么） */
@@ -1238,8 +1254,10 @@ function doWorkInner() {
             var srcL = byId(srcId);
             if (!srcL) continue;
             var sName = safeName(srcL);
-            var sVis = isVisible(srcL);
+            var sVis = sourceEyes[srcId];
             segOp.originals.push({ name: sName, id: srcId, visible: sVis });
+
+            if (!sVis) continue; // 隐藏源保留在原 PSD，避免 AE 将它的镜像点亮。
 
             /* ★ 用 copy()/paste() 复制（duplicate 会重算剪贴关系、把原始剪贴层解除剪贴） */
             var copyId = copyOneClipViaDuplicate(srcId, COPY_BOX, OPTIONS.copyPrefix, R.notes);
@@ -1552,6 +1570,7 @@ try {
         if (OPTIONS.askOptions && !batchOn() && !askDialog()) goOn = false;
         if (goOn) {
             savePrefs();
+            if (batchOn()) OPTIONS.makeDiffLayer = ($.global.PSJSX_DIFF_OK === true);
             logOpen();
             clearStopFlag();
             plog("===== ps 07 输出 AE 指令 JSON 开始 =====");
@@ -1559,11 +1578,7 @@ try {
             plog("生效选项：记录图层样式=" + (OPTIONS.recordFolderFx ? "开" : "关") +
                  "，建对比层=" + (OPTIONS.makeDiffLayer ? "开" : "关"));
 
-            /* 说明：本脚本【故意不建差值对比层】。
-               因为它只做"读 + 复制并关灯的副本"，PS 里看到的画面本来就不该变；
-               留着对比层只会污染画面、还要额外处理。想验证画面没变，
-               可以跑前后各存一份、或者用 AE 那边核对。 */
-
+            if (OPTIONS.makeDiffLayer && (!batchOn() || $.global.PSJSX_DIFF_OK === true)) createStepCompare(DOC, OPTIONS.diffName);
             /* ★ 动手前记结构基线 */
             var baseSnap = safeSnap();
             var tStart = nowMs();
@@ -1640,7 +1655,20 @@ try {
             var dest = null, destPath = "(未写出)";
             try {
                 var baseDir = (DOC.path ? DOC.path.fsName : Folder.temp.fsName);
-                dest = File(baseDir + "/" + DOC.name.replace(/\.[^.]+$/, "") + "_ae.json");
+                /* ★★ 优先用批处理（ps 00）指定的目标路径 ★★
+                 * 原因：ps 00 是"先跑步骤、最后才另存到输出目录并加后缀"，
+                 * 所以此刻 DOC.path / DOC.name 还是【源文件】的；
+                 * 直接按它算，JSON 会落在源目录、用源名字，跟最终 PSD 对不上。
+                 * （2026-12-02 实例：seperate psd\猛钳-精一_ae.json  vs  psd m test\猛钳-精一_已处理.psd）
+                 * 没有这个全局时（手动单跑），退回原来的"文档同级"逻辑。 */
+                var __targetOverride = "";
+                try { __targetOverride = $.global.PSJSX_AE_JSON_TARGET || ""; } catch (eJT) {}
+                if (__targetOverride) {
+                    dest = File(__targetOverride);
+                    plog("JSON 目标（批处理指定）：" + __targetOverride);
+                } else {
+                    dest = File(baseDir + "/" + DOC.name.replace(/\.[^.]+$/, "") + "_ae.json");
+                }
                 dest.encoding = "UTF-8";
                 dest.open("w");
                 dest.write(json);
@@ -1709,10 +1737,12 @@ try {
                       "· 记录图层样式 " + R.fx + " 个\n" +
                       (R.failed.length ? ("\n⚠ 失败 " + R.failed.length + " 个（见日志）") : "") +
                       "\n\nJSON：\n" + destPath + "\n日志：\n" + LOG.path;
+            stepMark(R.failed.length ? "FAIL|" + R.failed.join(" / ") : "OK");
             showResult(msg);
         }
     }
 } catch (eMain) {
+    stepMark("FAIL|" + eMain);
     try { pbClose(); } catch (eP) {}
     try {
         var __ln = ""; try { __ln = eMain.line; } catch (eL) {}

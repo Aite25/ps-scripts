@@ -26,6 +26,7 @@
  * ========================================================================== */
 
 (function () {
+#include "_共享 对比层.jsxinc"
 
 var OPTIONS = {
     askOptions: true,
@@ -82,7 +83,12 @@ function doMerge() {
             R.aborted = true;
             break;
         }
-        processOne(list[i], i + 1);
+        try { processOne(list[i], i + 1); }
+        catch (e) {
+            var reason = list[i].path + "：" + cleanMsg("" + e);
+            R.failed.push(reason);
+            plog("  ✗ 蒙版处理失败：" + reason);
+        }
     }
 
     pbClose();
@@ -90,7 +96,7 @@ function doMerge() {
 
 /* 处理单个候选图层：选中 → 下方建空层 → 重选 → Mrg2 */
 function processOne(meta, idxNo) {
-    var L = byId(meta.id);
+    var L = getId(meta.layer) === meta.id ? meta.layer : byId(meta.id);
     if (!L) { plog("· 图层已不存在，跳过：" + meta.path); return; }
     if (DONE_ID[meta.id]) return;
     DONE_ID[meta.id] = true;
@@ -108,6 +114,28 @@ function processOne(meta, idxNo) {
     if (isShapeLikeLayer(L) && !hasLayerMask(L)) {
         R.skipShape++;
         return;
+    }
+
+    // 直接应用像素蒙版，保留组内的剪贴链、图层样式、混合模式和不透明度。
+    if (hasLayerMask(L) && (L.kind === LayerKind.NORMAL || isShapeLikeLayer(L))) {
+        if (!selectById(meta.id)) throw new Error("无法选择蒙版图层：" + meta.path);
+        var maskDesc = descOf(L), enabledKey = sid("userMaskEnabled");
+        var enabled = !maskDesc.hasKey(enabledKey) || maskDesc.getBoolean(enabledKey);
+        if (L.allLocked) L.allLocked = false;
+        if (isShapeLikeLayer(L)) L.rasterize(RasterizeType.ENTIRELAYER);
+        if (hasLayerMask(L)) {
+            var ref = new ActionReference();
+            ref.putEnumerated(cid("Chnl"), cid("Chnl"), cid("Msk "));
+            var apply = new ActionDescriptor();
+            apply.putReference(cid("null"), ref);
+            apply.putBoolean(cid("Aply"), enabled);
+            executeAction(cid("Dlt "), apply, DialogModes.NO);
+        }
+        if (!hasLayerMask(L) && !hasVectorMask(L)) {
+            R.ok.push(meta.path);
+            plog("  已原位应用蒙版：" + meta.path);
+            return;
+        }
     }
 
     var nameBefore = safeName(L);
@@ -546,7 +574,8 @@ function countLayers() {
     return n;
 }
 
-function byId(id) {
+function byId(id) { return lookupStepLayer(DOC, id, findLayerByWalk); }
+function findLayerByWalk(id) {
     var found = null;
     walk(DOC, function (L) { if (!found && getId(L) === id) found = L; });
     return found;
@@ -578,7 +607,7 @@ function makeDiff() {
     try {
         try { $.global.PSJSX_DIFF = makeDiffBody; } catch (eG) {}
         if (typeof $.global.PSJSX_DIFF !== "function") { makeDiffBody(); return; }
-        DOC.suspendHistory("ps05 建对比层", "diffHookFn()");
+        DOC.suspendHistory("ps05 建对比层", "$.global.PSJSX_DIFF()");
     } catch (eH) {
         makeDiffBody();                     // 不支持就退回原样
     }
@@ -605,30 +634,10 @@ function diffSkipped() {
 
 function makeDiffBody() {
     if (diffSkipped()) return;         // 批处理不建；ps 00_single 会放行
-    selectTopVisible();
     try {
-        clearOldDiff();
-        selectById(getId(DOC.layers[0]));
-        if (!stampVisible()) throw new Error("盖印失败（mergeVisible 与备用方式都不行）");
-
-        var made = DOC.activeLayer;
-        try { made.name = OPTIONS.diffName; } catch (eN) {}
-        try {
-            var top = DOC.layers[0];
-            if (getId(top) !== getId(made)) made.move(top, ElementPlacement.PLACEBEFORE);
-        } catch (eM) {}
-        made = byId(getId(made)) || made;
-        if (made.parent !== DOC) throw new Error("对比图层没能移到文档最顶层");
-
-        try { made.blendMode = BlendMode.DIFFERENCE; }
-        catch (eB) { try { made.remove(); } catch (eB2) {} throw new Error("设差值失败"); }
-
-        /* ★ 建完立刻关掉对比层的眼睛：
-           它是全屏 DIFFERENCE（差值）层，可见时会让整个画面颜色彻底变样，
-           自动流水线里绝不能留着（用户确认：自动关掉，想看时手动点开）。 */
-        try { made.visible = false; } catch (eVis) {}
+        R.compareLayer = createStepCompare(DOC, OPTIONS.diffName);
         R.diffMade = true;
-        R.diffBase = readHist();
+        R.diffBase = measureStepCompare(R.compareLayer, readHist);
         if (R.diffBase) {
             plog("对比图层已建（最顶层，差值）。基准：非黑 " + R.diffBase.nonZero + " 个，最深 " + R.diffBase.maxIdx + "/255");
         }
@@ -639,40 +648,8 @@ function makeDiffBody() {
 }
 
 /* 被 suspendHistory 以字符串调用（必须在全局作用域里找得到这个名字） */
-function diffHookFn() {
-    try { return $.global.PSJSX_DIFF(); } catch (e) { return null; }
-}
 
-function clearOldDiff() {
-    var guard = 0;
-    try {
-        var L = findByName(DOC, OPTIONS.diffName);
-        while (L && guard < 20) { try { L.remove(); } catch (e) {} L = findByName(DOC, OPTIONS.diffName); guard++; }
-    } catch (e2) {}
-}
 
-function stampVisible() {
-    try {
-        var d = new ActionDescriptor();
-        d.putBoolean(cid("Dplc"), true);
-        executeAction(cid("MrgV"), d, DialogModes.NO);
-        return true;
-    } catch (e1) {}
-    try {
-        DOC.selection.selectAll();
-        var evC = sid("copyMerged");
-        if (evC === false) return false;
-        executeAction(evC, new ActionDescriptor(), DialogModes.NO);
-        var evP = sid("paste");
-        if (evP === false) return false;
-        var d2 = new ActionDescriptor();
-        var kIn = sid("inPlace");
-        if (kIn !== false) d2.putBoolean(kIn, true);
-        executeAction(evP, d2, DialogModes.NO);
-        try { DOC.selection.deselect(); } catch (eD) {}
-        return true;
-    } catch (e2) { return false; }
-}
 
 function readHist() {
     try {
@@ -686,7 +663,7 @@ function readHist() {
 /* 合并完了看一眼差值层：全黑 = 一个像素都没变 */
 function checkDiffAfterMerge() {
     if (!R.diffMade || !R.diffBase) return;
-    var now = readHist();
+    var now = measureStepCompare(R.compareLayer, readHist);
     if (!now) return;
     if (now.nonZero === 0) plog("✔ 差值对比：画面纯黑 → 一个像素都没变（理想结果）");
     else if (now.maxIdx <= R.diffBase.maxIdx + 3) {
@@ -697,16 +674,6 @@ function checkDiffAfterMerge() {
 }
 
 /* 盖印前先选中"最上面那个可见图层"（活动图层被隐藏时 mergeVisible 会拒绝执行） */
-function selectTopVisible() {
-    try {
-        var list = DOC.layers;
-        for (var i = 0; i < list.length; i++) {
-            var v = true;
-            try { v = (list[i].visible !== false); } catch (eV) { v = true; }
-            if (v) { DOC.activeLayer = list[i]; return; }
-        }
-    } catch (e) {}
-}
 
 /* 运行前把所有"脚本生成的对比层"（以 __对比 开头）的眼睛关掉 */
 function hideCompareLayers() {
@@ -825,6 +792,11 @@ function placeWindowOnHostScreen(w, isRunner) {
 }
 
 
+function stepMark(text) {
+    if (!batchOn()) return;
+    var f = File(Folder.temp + "/psjsx_step_result.txt");
+    if (f.open("w")) { try { f.writeln(text); } finally { f.close(); } }
+}
 function batchOn() {
     try { return ($.global.PSJSX_BATCH === true); } catch (e) { return false; }
 }
@@ -1010,6 +982,7 @@ try {
         if (OPTIONS.askOptions && !askDialog()) goOn = false;
         if (goOn) {
             savePrefs();
+            if (batchOn()) OPTIONS.makeDiffLayer = ($.global.PSJSX_DIFF_OK === true);
             logOpen();
             plog("===== ps 05 合并带蒙版的图层 开始 =====");
             plog("文档：" + DOC.name);
@@ -1045,12 +1018,15 @@ try {
                 if (left.length > 0) plog("收尾复查：候选里还剩 " + left.length + " 个（多为失败或被跳过的）");
             } catch (eS) {}
 
+            if (R.failed.length) stepMark("FAIL|蒙版处理失败 " + R.failed.length + " 层");
+            else stepMark("OK");
             writeSummary();
             finishShort("完成：候选 " + R.total + " 个，成功 " + R.ok.length +
                         "，失败 " + R.failed.length + "\n耗时约 " + R.elapsed + " 秒");
         }
     }
 } catch (eMain) {
+    stepMark("FAIL|" + eMain);
     try { pbClose(); } catch (eP) {}
     try {
         var __ln = ""; try { __ln = eMain.line; } catch (eL) {}

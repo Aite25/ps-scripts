@@ -143,21 +143,6 @@ function stepMark(text) {
 
 
 /* 运行前：把所有"脚本生成的对比层"（以 __对比 开头）的眼睛关掉 */
-/* 盖印前先选中"最上面那个可见图层" —— 活动图层被隐藏时，PS 的"合并可见图层"会拒绝执行，
-   导致盖印失败或拿到空/黑结果（这就是对比层全黑的原因）。 */
-function selectTopVisible() {
-    try {
-        var ls = DOC.layers;
-        for (var i = 0; i < ls.length; i++) {
-            var v = true;
-            try { v = (ls[i].visible !== false); } catch (eV) {}
-            if (v) { selectLayer(ls[i]); return true; }
-        }
-        if (ls.length) selectLayer(ls[0]);
-    } catch (e) {}
-    return false;
-}
-
 function hideCompareLayers() {
     var n = 0;
     walk(DOC, function (L) {
@@ -302,39 +287,6 @@ function clearOldDiff() {
     } catch (e2) {}
 }
 
-function stampVisible() {
-    if (tryStampMergeVisible()) return true;
-    return tryStampCopyMerged();
-}
-
-function tryStampMergeVisible() {
-    try {
-        var d = new ActionDescriptor();
-        d.putBoolean(charIDToTypeID("Dplc"), true);                 // duplicate = 盖印（不是合并）
-        executeAction(charIDToTypeID("MrgV"), d, DialogModes.NO);
-        return true;
-    } catch (e) { return false; }
-}
-
-function tryStampCopyMerged() {
-    try {
-        DOC.selection.selectAll();
-        var evC = sid("copyMerged");
-        if (evC === false) return false;
-        executeAction(evC, new ActionDescriptor(), DialogModes.NO);
-
-        var evP = sid("paste");
-        if (evP === false) return false;
-        var d = new ActionDescriptor();
-        var kIn = sid("inPlace");
-        if (kIn !== false) d.putBoolean(kIn, true);
-        executeAction(evP, d, DialogModes.NO);
-
-        try { DOC.selection.deselect(); } catch (eD) {}
-        return true;
-    } catch (e) { return false; }
-}
-
 function readHist() {
     try {
         var h = DOC.histogram;
@@ -470,7 +422,7 @@ function makeDiff() {
     try {
         try { $.global.PSJSX_DIFF = makeDiffBody; } catch (eG) {}
         if (typeof $.global.PSJSX_DIFF !== "function") { makeDiffBody(); return; }
-        DOC.suspendHistory("ps01 建对比层", "diffHookFn()");
+        DOC.suspendHistory("ps01 建对比层", "$.global.PSJSX_DIFF()");
     } catch (eH) {
         makeDiffBody();                     // 不支持就退回原样（拆成几步，不影响功能）
     }
@@ -497,44 +449,38 @@ function diffSkipped() {
 
 function makeDiffBody() {
     if (diffSkipped()) return;         // 批处理不建；ps 00_single 会放行
-    selectTopVisible();
+    var merged = null;
+    var made = null;
     try {
-        clearOldDiff();
-        var top = DOC.layers[0];
-        selectLayer(top);
-        if (!stampVisible()) throw new Error("盖印可见图层失败（mergeVisible 与备用方式都不行）");
-
-        var made = DOC.activeLayer;
-        try { made.name = OPTIONS.diffName; } catch (eN) {}
-
-        // 必须落到文档最顶层：留在图层组里会被组的混合/蒙版/剪贴再作用一次 → 淡淡色差
+        // 合并副本保留整幅合成画面，直接复制到文档开头，避免落入当前图层组。
+        merged = DOC.duplicate("PS01 临时合成", true);
         try {
-            var t2 = DOC.layers[0];
-            if (getId(t2) !== getId(made)) made.move(t2, ElementPlacement.PLACEBEFORE);
-        } catch (eM) {}
-        made = byId(getId(made)) || made;
-        if (made.parent !== DOC) throw new Error("对比图层没能移到文档最顶层（可能还在图层组里）");
-
-        try {
-            made.blendMode = BlendMode.DIFFERENCE;
-        } catch (eB) {
-            try { made.remove(); } catch (eB2) {}
-            throw new Error("没法设成差值混合模式，已撤掉这个图层");
+            made = merged.activeLayer.duplicate(DOC, ElementPlacement.PLACEATBEGINNING);
+        } finally {
+            merged.close(SaveOptions.DONOTSAVECHANGES);
+            app.activeDocument = DOC;
         }
-        /* ★ 建完立刻关掉对比层的眼睛：
-           它是全屏 DIFFERENCE（差值）层，可见时会让整个画面颜色彻底变样，
-           自动流水线里绝不能留着（用户确认：自动关掉，想看时手动点开）。 */
-        try { made.visible = false; } catch (eVis) {}
+        var top = DOC.layers[0];
+        // 单画板文档会把覆盖它的像素层自动归入画板，此时验证画板内的首层。
+        if (DOC.layers.length === 1 && isGroup(top)) {
+            var ref = new ActionReference();
+            ref.putIdentifier(sid("layer"), getId(top));
+            var desc = executeActionGet(ref);
+            var key = sid("artboardEnabled");
+            if (desc.hasKey(key) && desc.getBoolean(key)) top = top.layers[0];
+        }
+        if (!made || getId(top) !== getId(made))
+            throw new Error("对比层未出现在文档最顶层");
+        made.name = OPTIONS.diffName;
+        made.blendMode = BlendMode.DIFFERENCE;
+        made.visible = false;
         RESULT.diffMade = true;
         RESULT.diffBase = readHist();
     } catch (e) {
+        if (made) made.remove();
         RESULT.diffWhy = cleanMsg("" + e);
+        stepMark("FAIL|" + RESULT.diffWhy);
     }
-}
-
-/* 被 suspendHistory 以字符串调用（必须在全局作用域里找得到这个名字） */
-function diffHookFn() {
-    try { return $.global.PSJSX_DIFF(); } catch (e) { return null; }
 }
 
 /* ------------------------------ 选项记忆 ------------------------------ */

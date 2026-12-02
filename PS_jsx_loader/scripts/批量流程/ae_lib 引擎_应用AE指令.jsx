@@ -1,4 +1,4 @@
-// ===========================================================================
+﻿// ===========================================================================
 // AE 共用引擎：读 ps 07 生成的 JSON，对 AE 工程做操作
 // ===========================================================================
 // 【这不是给人直接双击跑的入口】它被 批量流程\ae 08 应用AE指令JSON.jsx 用
@@ -242,7 +242,62 @@ function AE_findAllJsonInProject(report) {
     return out;
 }
 
-function AEHandoffRun() {
+var AE_jobScope = null;
+var AE_doneLabel = "AE08 已处理";
+function AE_markerExists(prop) {
+    for (var i = 1; i <= prop.numKeys; i++) {
+        var params = prop.keyValue(i).getParameters();
+        if (params["AE08.completed"] === "1") return true;
+    }
+    return false;
+}
+function AE_markDone(scope, file) {
+    var prop = scope.marker, value = new MarkerValue(AE_doneLabel);
+    value.setParameters({"AE08.completed":"1", "JSON":file.fsName});
+    var t = scope.anchor.inPoint, step = scope.root.frameDuration;
+    while (prop.numKeys && Math.abs(prop.keyTime(prop.nearestKeyIndex(t)) - t) < 0.00001) t += step;
+    prop.setValueAtTime(t, value);
+}
+function AE_bindJson(file, data) {
+    var target = file.fsName.toLowerCase(), matches = [];
+    function inspect(root, anchor) {
+        var seen = {}, comps = [], textHit = false, fileHit = false;
+        function walk(comp) {
+            if (seen[comp.id]) return;
+            seen[comp.id] = true;
+            comps.push(comp);
+            for (var k = 1; k <= comp.numLayers; k++) {
+                var l = comp.layer(k), source = l.source;
+                if (l.name.indexOf("__AE_JSON") === 0) {
+                    var txt = AE_textOf(l).replace(/^\s+|\s+$/g, "");
+                    if (txt && File(txt).fsName.toLowerCase() === target) textHit = true;
+                }
+                if (source instanceof CompItem) walk(source);
+                else if (source instanceof FootageItem && source.file &&
+                    source.file.fsName.replace(/\.ps[db]$/i, "_ae.json").toLowerCase() === target) fileHit = true;
+            }
+        }
+        walk(root);
+        if (textHit || fileHit) matches.push({root:root, anchor:anchor, marker:anchor.property("ADBE Marker"),
+            comps:{numItems:comps.length, item:function(i){return comps[i-1];}}, seen:seen});
+    }
+    for (var i = 1; i <= app.project.numItems; i++) {
+        var c = app.project.item(i);
+        if (!(c instanceof CompItem)) continue;
+        for (var j = 1; j <= c.numLayers; j++) {
+            var l = c.layer(j);
+            if (l.source instanceof CompItem && (l.source.name === (data.mirrorRootName || "__AE_结构") ||
+                l.name === (data.mirrorRootName || "__AE_结构"))) inspect(c,l);
+        }
+    }
+    if (matches.length === 1) return matches[0];
+    var selected = [];
+    for (var m = 0; m < matches.length; m++) if (app.project.activeItem &&
+        matches[m].root.id === app.project.activeItem.id) selected.push(matches[m]);
+    if (selected.length === 1) return selected[0];
+    throw Error("无法唯一匹配 JSON 对应的 __AE_结构 图层，请打开对应 PSD 的主合成。");
+}
+function AEHandoffRun(protectRepeat) {
     var quiet = false;
     try { quiet = !!$.global.AE_HANDOFF_QUIET; } catch (e0) {}
 
@@ -290,25 +345,8 @@ function AEHandoffRun() {
         alert("工程里发现 " + real.length + " 个 JSON，将依次执行：\n" + listTxt);
     }
 
-    /* ★★★ 样式命令闸门：整批只做一次（不能每个 JSON 弹一次） ★★★
-     * 取消 = 一份都不跑，工程保持原样。 */
-    if (AE_TRY_FX) {
-        AE_rptOpen(real[0].file);
-        var gateRep = { push: function (s) { try { AE_rptWrite(s); } catch (eG) {} } };
-        var gateOK = true;
-        try { gateOK = AE_warmupGate(gateRep); } catch (eGate) { gateOK = true; }
-        AE_rptClose();
-        if (!gateOK) {
-            if (!quiet) {
-                alert("已取消：本次没有做任何修改。\n\n" +
-                      "需要的话，先在 AE 里随便给一层加一次图层样式（加完可删），再重跑。");
-            }
-            return;
-        }
-    }
-
     /* ---- 依次执行 ---- */
-    var okJobs = [], failJobs = [];
+    var okJobs = [], failJobs = [], skippedJobs = [];
     for (var m = 0; m < real.length; m++) {
         var f = real[m].file;
         try { AE_rptOpen(f); } catch (eO) {}
@@ -329,16 +367,23 @@ function AEHandoffRun() {
 
         try { AE_rptWrite("JSON 读取成功，开始应用。"); AE_rptWrite(""); } catch (eW1) {}
         try {
-            AE_Apply(data, f);
-            okJobs.push({ file: f });
+            AE_jobScope = protectRepeat ? AE_bindJson(f, data) : null;
+            if (AE_jobScope && AE_markerExists(AE_jobScope.marker)) {
+                skippedJobs.push(f);
+                AE_rptWrite("已跳过：__AE_结构 上已有 AE08 完成标记。");
+            } else {
+                if (AE_Apply(data, f) === false) throw Error("部分指令未完成，请检查处理报告。");
+                okJobs.push({ file: f });
+            }
         } catch (eAll) {
             try {
                 AE_rptWrite("");
-                AE_rptWrite("★★ AE_Apply 整体出错：" + eAll);
+                AE_rptWrite("★★ AE_Apply 整体出错：" + String(eAll));
                 try { AE_rptWrite("   （行 " + eAll.line + "）"); } catch (e3) {}
             } catch (eW2) {}
-            failJobs.push({ file: f, why: "AE_Apply 出错：" + eAll });
+            failJobs.push({ file: f, why: "AE_Apply 出错：" + String(eAll) });
         }
+        AE_jobScope = null;
         try {
             AE_rptWrite("");
             AE_rptWrite("报告结束。" + (AE_RPT.path ? ("　文件：" + AE_RPT.path) : ""));
@@ -350,6 +395,7 @@ function AEHandoffRun() {
     if (!quiet) {
         var msg = "ae 08 完成：" + okJobs.length + " 份成功" +
                   (failJobs.length ? ("，" + failJobs.length + " 份失败") : "") + "。\n";
+        if (skippedJobs.length) msg += "已有标记，跳过 " + skippedJobs.length + " 份。删除 __AE_结构 图层上的「AE08 已处理」标记可重跑。\n";
         for (var o1 = 0; o1 < okJobs.length; o1++) msg += "\n✔ " + AE_baseNameOf(okJobs[o1].file.fsName);
         for (var o2 = 0; o2 < failJobs.length; o2++) {
             msg += "\n✘ " + AE_baseNameOf(failJobs[o2].file.fsName) + "\n   " + failJobs[o2].why;
@@ -381,7 +427,8 @@ function AE_N(v, d) { try { var n = Number(v); return isNaN(n) ? d : n; } catch 
    在根级根本找不到，永远返回 null（引擎报"找不到镜像根（可能没导入）"）。
    现在递归进 FolderItem 里找；优先返回【合成】，其次别的类型。 */
 function AE_findItemByName(name, inFolder) {
-    var root = inFolder ? inFolder : app.project.rootFolder;
+    if (AE_jobScope && name === AE_jobScope.anchor.source.name) return AE_jobScope.anchor.source;
+    var root = inFolder || (AE_jobScope ? AE_jobScope.comps : app.project.rootFolder);
     var anyHit = null;
     var res = null;
     (function rec(folder, depth) {
@@ -755,6 +802,10 @@ function AE_ReadJson(f) {
 /* __AE_jsonCopies 在 AE 里是个 precomp，它被某个父合成的一层引用着。
    关掉那一层（enabled=false）就等于"关掉这个合成的眼睛"。 */
 function AE_hideCopiesBox(boxName, report) {
+    if (AE_jobScope) {
+        AE_jobScope.anchor.enabled = false;
+        return AE_jobScope.anchor.enabled === false;
+    }
     if (!boxName) { report.push("  · JSON 里没有 copyFolderName，跳过"); return false; }
     var box = AE_findItemByName(boxName);
     if (!box) { report.push("  · 找不到工程项「" + boxName + "」，跳过关眼睛"); return false; }
@@ -777,7 +828,7 @@ function AE_hideCopiesBox(boxName, report) {
                 }
             } else if (it instanceof FolderItem) rec(it);
         }
-    })(app.project.rootFolder);
+    })(AE_jobScope ? AE_jobScope.comps : app.project.rootFolder);
 
     if (shut === 0) report.push("  · 没有任何合成引用「" + boxName + "」，无需关眼睛");
     return shut > 0;
@@ -984,7 +1035,7 @@ function AE_findLayerAnywhereDeep(name) {
                 }
             } else if (it instanceof FolderItem) { rec(it, depth + 1); if (res) return; }
         }
-    })(app.project.rootFolder, 0);
+    })(AE_jobScope ? AE_jobScope.comps : app.project.rootFolder, 0);
     return res;
 }
 
@@ -1056,6 +1107,7 @@ var AE_FX_MAP = [
  *
  * 命中多个时取图层最多的那个（根合成通常层数最多）。 */
 function AE_findRootComp() {
+    if (AE_jobScope) return AE_jobScope.root;
     var ANCHORS = ["__AE_jsonCopies", "__AE_结构"];
     var best = null, bestN = -1;
     var byAnchor = null, byAnchorN = -1;
@@ -1576,43 +1628,32 @@ function AE_tryStyleCmd(comp, layer, prefix, id, how, report) {
     return true;
 }
 
+var AE_COLOR_PRESET = File(File($.fileName).parent.fsName + "/AE08ColorOverlay.ffx");
 function AE_applyLayerStyle(comp, layer, m, report) {
-    /* ---- 收集候选命令 ID（去重）：实测写死的优先，再 findMenuCommandId 查到的 ---- */
-    var ids = [];
-    function addId(id, how) {
-        if (!id || id <= 0) return;
-        for (var q = 0; q < ids.length; q++) { if (ids[q].id === id) return; }
-        ids.push({ id: id, how: how });
+    var active = AE_makeActive(comp, layer, report);
+    if (!active.active || !active.selected) return false;
+    var seen = {};
+    function attempt(id, label) {
+        if (!(id > 0) || seen[id]) return false;
+        seen[id] = true;
+        return AE_tryStyleCmd(comp, layer, m.prefix, id, label, report);
     }
-    addId(m.cmdId, "实测 " + m.cn);
-    if (m.cmdId && m.cmdId > 0) report.push("      [菜单] 实测命令 ID：" + m.cmdId);
-    for (var i = 0; i < m.menu.length; i++) {
-        var nm = m.menu[i];
-        report.push("      [菜单] findMenuCommandId(\"" + nm + "\") …");
-        var id = AE_menuCmdId(nm, report);
-        if (id <= 0) { report.push("      [菜单]   没找到这个菜单命令"); continue; }
-        report.push("      [菜单]   ID = " + id);
-        addId(id, "名字查到 " + nm);
+    // 与 DalimaoShortcuts 相同：选中真实目标后先按英文名取命令，立即执行。
+    var names = [m.menu[1], m.menu[0]].concat(m.menu.slice(2));
+    for (var i = 0; i < names.length; i++) {
+        if (attempt(AE_menuCmdId(names[i], report), names[i])) return true;
     }
-    if (ids.length === 0) { report.push("      [菜单] ★ 没有任何可用的命令 ID，放弃"); return false; }
+    if (attempt(m.cmdId, m.cn + " 固定 ID")) return true;
+    if (m.prefix !== "solidFill") return false;
+    try {
+        if (!AE_COLOR_PRESET.exists || comp.selectedLayers.length !== 1 ||
+            comp.selectedLayers[0].index !== layer.index) return false;
+        layer.applyPreset(AE_COLOR_PRESET);
+        var group = layer.property("ADBE Layer Styles").property("solidFill/enabled");
+        report.push("      原生颜色叠加预设已应用；enabled=" + group.enabled);
+        return group.enabled === true;
+    } catch (e) { report.push("      颜色叠加预设失败：" + String(e)); return false; }
 
-    /* 确认活动合成 + 选中目标层，然后依次试候选 ID（第一个执行成功的就返回 true） */
-    var a = AE_makeActive(comp, layer, report);
-    /* ★★ 关键：activeItem 不是目标合成时，执行菜单命令【完全不生效】 ★★
-       实测（19:12）：activeItem=null 时 executeCommand(9004) 执行完 canSetEnabled 仍是 false；
-       把 activeItem 切到目标合成后再执行，立刻变成 enabled=true / canSetEnabled=true。
-       所以这里必须两个条件都满足才继续，否则宁可跳过（跳过只是没样式，执行了反而白跑）。 */
-    if (!a.active || !a.selected) {
-        report.push("      ★ 无法把目标合成变成 activeItem（或目标层没选中）→ 跳过这个样式，避免无效命令");
-        return false;
-    }
-    for (var k = 0; k < ids.length; k++) {
-        if (AE_tryStyleCmd(comp, layer, m.prefix, ids[k].id, ids[k].how, report)) return true;
-    }
-    report.push("      [菜单] ★ 所有候选 ID 都没能让样式真正启用");
-    report.push("      [菜单] ★ 请在 AE 里手动给这一层加【" + m.cn + "】：");
-    report.push("      [菜单]   右键图层 → 图层样式 → " + m.cn + "，然后按 PS 的参数调值");
-    return false;
 }
 
 
@@ -1863,7 +1904,7 @@ function AE_setLsParams(layer, prefix, one, report) {
         var rgb = [AE_N(col.red, 255) / 255, AE_N(col.grain, 255) / 255, AE_N(col.blue, 255) / 255];
         var ci = AE_findLsProp(layer, prefix, "color", ["Color", "颜色"], report, "颜色");
         if (ci) {
-            try { ci.p.setValue(rgb); ok++; report.push("        ✔ 颜色 = " + rgb.join(",") + "（" + ci.how + "）"); }
+            try { if (ci.p.value.length === 4) rgb.push(1); ci.p.setValue(rgb); ok++; report.push("        ✔ 颜色 = " + rgb.join(",") + "（" + ci.how + "）"); }
             catch (eC2) { report.push("        ⚠ 颜色设不上：" + eC2); miss.push("颜色"); }
         } else {
             miss.push("颜色");
@@ -1985,156 +2026,11 @@ function AE_queueStyleTask(name, effects, label, report, chain) {
  *   ✔ 成功 -> 后面几个样式大概率都能成
  *   ✘ 失败 -> 报告里明说"AE 命令未就绪"，别让用户对着 0 个成功猜。
  * -------------------------------------------------------------------------- */
-function AE_primeStyleCommands(report) {
-    var tmp = null;
-    try {
-        tmp = app.project.items.addComp("__AE_prime", 64, 64, 1, 1, 25);
-        var s = tmp.layers.addSolid([0.5, 0.5, 0.5], "__AE_prime_solid", 64, 64, 1);
-        try { tmp.openInViewer(); } catch (e0) {}
-        try { $.sleep(300); } catch (e1) {}
-        for (var q = 1; q <= tmp.numLayers; q++) { try { tmp.layer(q).selected = false; } catch (e2) {} }
-        try { s.selected = true; } catch (e3) {}
-        var grp = null;
-        try {
-            var ls = s.property("ADBE Layer Styles");
-            for (var g = 1; g <= ls.numProperties; g++) {
-                var gg = null;
-                try { gg = ls.property(g); } catch (e4) { continue; }
-                var mn = "";
-                try { mn = "" + gg.matchName; } catch (e5) { continue; }
-                if (mn === "bevelEmboss/enabled") { grp = gg; break; }
-            }
-        } catch (e6) {}
-        if (!grp) return false;
-        for (var t = 0; t < 5; t++) {
-            try { app.executeCommand(9004); } catch (e7) {}
-            var en = false;
-            try { en = (grp.enabled === true); } catch (e8) {}
-            if (en) return true;
-            try { $.sleep(250); } catch (e9) {}
-        }
-        return false;
-    } catch (eAll) {
-        return false;
-    } finally {
-        try { if (tmp) tmp.remove(); } catch (e10) {}
-    }
-}
-
-/* ★★★ 样式命令未就绪时的弹框 ★★★
- * 实测（2026-11-30，2/2 复现）：在 AE 界面里手动加过一次图层样式之后，
- * app.executeCommand(9000~9008) 立刻从"全哑"变成"全通"。所以这里直接问用户，
- * 让他点一下，然后我们重新自检一遍，而不是让他对着 0 个成功去猜。
- *
- * 桥驱动（AE_HANDOFF_QUIET=true）时【不弹】：那会卡住宿主的 JS 引擎，桥会一直等。
- * -------------------------------------------------------------------------- */
-/* ★ 只弹一次、只有一个【确定】按钮的告知框。
- *
- * 为什么不能用 confirm 循环（2026-11-30 踩过）：
- *   confirm/alert 都是【模态】的 —— 弹窗期间用户根本没法去 AE 里操作。
- *   原来写的是"点确定后我重新检测"，可用户在这一步做不了任何事，
- *   检测必然还是失败，于是又弹一次，最多弹 5 次，用户只能点"否"结束。
- *   而且 confirm 的按钮是【是/否】，文案里写"确定/取消"也对不上。
- *
- * 现在：弹一次、讲清楚，然后本次直接跳过样式（副本/遮罩/位置/不透明度都照常），
- *       让用户下次跑之前先手动加一次样式。 */
-function AE_askWarmup(report) {
-    if ($.global.AE_HANDOFF_QUIET) {
-        report.push("     （安静模式，不弹框；请手动在 AE 里加一次图层样式后再跑）");
-        return false;
-    }
-    var msg = "【本次没有还原图层样式】" + "\n\n" +
-              "原因：这个 AE 会话里，脚本调用「图层 > 图层样式」的命令暂时无效。" + "\n" +
-              "（在 AE 界面里手动用过一次之后就会恢复，这是 AE 侧的现象，不是脚本出错）" + "\n\n" +
-              "本次已经做完的：副本、alpha 遮罩、位置、不透明度 —— 都不受影响。" + "\n" +
-              "本次跳过的：图层样式（斜面和浮雕 / 颜色叠加 / 外发光 等）。" + "\n\n" +
-              "★ 下次跑之前，请先在 AE 里做一次：" + "\n" +
-              "   随便选一个图层 → 右键 → 图层样式 → 斜面和浮雕" + "\n" +
-              "   （加完可以把那一层删掉，不影响处理）" + "\n" +
-              "   然后再运行 ae08，图层样式就能自动加上。";
-    try { alert(msg); } catch (eA) {}
-    return false;
-}
-
-/* ★★★ 样式命令闸门（放在整个 ae08 的【最前面】）★★★
- * 需求：自检不通过时弹一个框，两个选项 ——
- *   【强行执行】继续跑（样式可能加不上，其它照做）
- *   【取消】   这次【什么都不做】，一行都不改
- *
- * 为什么必须在最前面：样式是最后一步，那时候副本/遮罩早就改完了，
- * 再让用户"取消"就没意义了。
- *
- * confirm() 只能给"是/否"，所以这里用 ScriptUI 的 dialog 自定义按钮。
- * 桥驱动（AE_HANDOFF_QUIET）时不弹框，直接放行，免得卡住宿主 JS 引擎。
- * -------------------------------------------------------------------------- */
-function AE_warmupGate(report) {
-    var primed = false;
-    try { primed = AE_primeStyleCommands(report); } catch (eP) { primed = false; }
-    if (primed) {
-        report.push("  ✔ 样式命令自检通过（临时层上试加斜面和浮雕成功）");
-        return true;
-    }
-    report.push("  ★★ 样式命令自检【失败】：这个 AE 会话里 app.executeCommand(9004) 无效");
-
-    if ($.global.AE_HANDOFF_QUIET) {
-        report.push("     （桥驱动模式，不弹框；继续执行，样式可能加不上）");
-        return true;
-    }
-
-    var choice = "cancel";
-    try {
-        var w = new Window("dialog", "图层样式命令未就绪");
-        w.orientation = "column";
-        w.alignChildren = "left";
-        var t1 = w.add("statictext", undefined,
-            "这个 AE 会话里，脚本调用「图层 > 图层样式」的命令暂时无效。");
-        t1.preferredSize.width = 520;
-        var t2 = w.add("statictext", undefined,
-            "（在 AE 界面里手动用过一次之后就会恢复，这是 AE 侧的现象）");
-        t2.preferredSize.width = 520;
-        w.add("statictext", undefined, " ");
-        var t3 = w.add("statictext", undefined, "现在有两个选择：");
-        var t4 = w.add("statictext", undefined,
-            "· 强行执行：继续跑，副本/遮罩照做，样式可能加不上");
-        var t5 = w.add("statictext", undefined,
-            "· 取消：这次什么都不做，工程保持原样");
-        w.add("statictext", undefined, " ");
-        var grp = w.add("group");
-        grp.alignment = "right";
-        var bForce = grp.add("button", undefined, "强行执行");
-        var bCancel = grp.add("button", undefined, "取消");
-        bForce.onClick = function () { choice = "force"; try { w.close(); } catch (e1) {} };
-        bCancel.onClick = function () { choice = "cancel"; try { w.close(); } catch (e2) {} };
-        w.show();
-    } catch (eDlg) {
-        report.push("     （弹框失败：" + eDlg + "；按取消处理，本次不执行）");
-        choice = "cancel";
-    }
-    if (choice === "force") {
-        report.push("     → 用户选择【强行执行】");
-        return true;
-    }
-    report.push("     → 用户选择【取消】，本次什么都不做");
-    return false;
-}
-
 function AE_flushStyleTasks(report) {
     var n = AE_STYLE_TASKS.length;
     report.push("");
     if (n === 0) { report.push("===== 图层样式：没有需要应用的 =====\n"); return 0; }
     report.push("===== 统一应用图层样式（" + n + " 项；放在所有图层操作之后，降低 AE 崩溃风险）=====");
-    /* ★ 先做界面预热（没有活动合成时先打开主合成），否则图层样式菜单命令不生效 */
-    try { AE_warmUpViewer(report); } catch (eWU) { report.push("  （预热出错：" + eWU + "）"); }
-
-    /* ★ 命令就绪自检：不成就弹框让用户手动点一下，然后重新检测（最多 5 轮） */
-    var primed = false;
-    try { primed = AE_primeStyleCommands(report); } catch (ePrime) { primed = false; }
-    if (primed) {
-        report.push("  ✔ 样式命令自检通过（临时层上试加斜面和浮雕成功）");
-    } else {
-        report.push("  ★★ 样式命令仍然无效：本次跳过图层样式（副本/遮罩/位置/不透明度不受影响）");
-        report.push("     → 下次跑之前请先在 AE 里手动给任意一层加一次图层样式（可删掉）");
-    }
     var ok = 0;
     AE_FX_EYE_OFF = 0;         /* 队列开始，重新计数 */
     for (var i = 0; i < n; i++) {
@@ -2294,7 +2190,7 @@ function AE_restoreLayerEffects(op, report) {
         report.push("       或者先手动点开一次「" + hit.comp.name + "」的 timeline 页签再跑。");
     }
 
-    try { AE_dumpLsMenuIds(report); } catch (eDump) { report.push("    （菜单名探测出错：" + eDump + "）"); }
+
 
     var fx = op.layerEffects;
     var keys = [];
@@ -2310,7 +2206,7 @@ function AE_restoreLayerEffects(op, report) {
     report.push("    JSON 里的样式键（眼睛状态）：" + eyeLine.join("　"));
     report.push("      （开 = PS 里勾上了，会还原；关 = PS 里眼睛是关的，跳过；无 = 样式里没这个效果）");
 
-    var okCnt = 0, tried = 0, unmatched = [];
+    var okCnt = 0, required = 0, tried = 0, unmatched = [];
     for (var i = 0; i < keys.length; i++) {
         var raw = keys[i];
         var norm = AE_normFxKey(raw);
@@ -2340,6 +2236,7 @@ function AE_restoreLayerEffects(op, report) {
         }
 
         report.push("    ── " + m.cn + "（" + raw + "）");
+        required++;
         var applied = false;
         if (AE_TRY_LAYER_STYLES) {
             applied = AE_applyLayerStyle(hit.comp, hit.layer, m, report);
@@ -2411,7 +2308,7 @@ function AE_restoreLayerEffects(op, report) {
     }
     if (unmatched.length > 0) report.push("    （这些键没有对应效果，已忽略：" + unmatched.join(", ") + "）");
     report.push("  " + (okCnt > 0 ? "✔" : "⚠") + " 文件夹「" + nm + "」样式：试了 " + tried + " 个样式，应用了 " + okCnt + " 个");
-    return okCnt > 0;
+    return okCnt === required;
 }
 
 
@@ -2470,6 +2367,7 @@ function AE_Apply(data, f) {
 
     var boxName = AE_S(data.copyFolderName, "__AE_jsonCopies");
     var ops = data.ops || [];
+    var complete = true;
     var nHide = 0, nCopy = 0, nMatte = 0, nFx = 0, nSkip = 0;
 
     try {
@@ -2495,7 +2393,7 @@ function AE_Apply(data, f) {
             if (kind === "folderStyles") {
                 var fs2 = null;
                 try { fs2 = AE_handleFolderStyles(op, report); } catch (eFS) { report.push("  ★ folderStyles 处理出错：" + eFS); }
-                if (fs2 && fs2.ok) nSkip++; else nSkip++;   /* 样式在最后统一应用，这里只排队列 */
+                if (!fs2 || !fs2.ok) complete = false;   /* 样式在最后统一应用，这里只排队列 */
                 report.push("");
                 continue;
             }
@@ -2504,7 +2402,7 @@ function AE_Apply(data, f) {
             if (kind === "folderMask") {
                 var fm = null;
                 try { fm = AE_handleFolderMask(op, report); } catch (eFM) { report.push("  ★ folderMask 处理出错：" + eFM); }
-                if (fm && fm.ok) nMatte++; else nSkip++;
+                if (fm && fm.ok) nMatte++; else { nSkip++; complete = false; }
                 /* 文件夹自己的图层样式 -> 排进队列（最后统一应用） */
                 if (op.layerEffects && fm && fm.ok) {
                     AE_queueStyleTask(AE_S((op.target || {}).name, ""), op.layerEffects,
@@ -2517,7 +2415,7 @@ function AE_Apply(data, f) {
 
             if (kind !== "clipAboveFolder") {
                 report.push("  · 暂不支持的操作类型，跳过");
-                nSkip++;
+                complete = false; nSkip++;
                 report.push("");
                 continue;
             }
@@ -2573,7 +2471,7 @@ function AE_Apply(data, f) {
                 report.push("      (3) AE 项目里有没有名为「" + (AE_S(data.mirrorRootName, "") || "?") + "」的合成？");
                 report.push("          （在项目面板的「<文档名> Layers」文件夹里找找；");
                 report.push("            如果没有，可能是导入时这个图层组眼睛关着、被 AE 跳过了）");
-                nSkip++; report.push(""); continue;
+                complete = false; nSkip++; report.push(""); continue;
             }
 
             /* 在目标合成里找"名字"文件夹对应的那一层 */
@@ -2581,7 +2479,7 @@ function AE_Apply(data, f) {
             var folderLayer = AE_findLayerInComp(targetComp, folderName);
             if (!folderLayer) {
                 report.push("  ★ 在「" + targetComp.name + "」里找不到「" + folderName + "」层，跳过");
-                nSkip++; report.push(""); continue;
+                complete = false; nSkip++; report.push(""); continue;
             }
             report.push("  找到文件夹层「" + folderName + "」（index=" + folderLayer.index + "）");
 
@@ -2604,7 +2502,7 @@ function AE_Apply(data, f) {
                 var box = AE_findItemByName(boxName);
                 try { if (box instanceof CompItem) srcComp = box; } catch (eB) {}
             }
-            if (!srcComp) { report.push("  ★ 找不到任何副本来源（镜像和 " + boxName + " 都没有）"); nSkip++; report.push(""); continue; }
+            if (!srcComp) { report.push("  ★ 找不到任何副本来源（镜像和 " + boxName + " 都没有）"); complete = false; nSkip++; report.push(""); continue; }
             report.push("  副本来源合成 = 「" + srcComp.name + "」（" + srcComp.numLayers + " 层）");
 
             /* ★ ② 把副本复制进去（按 orderTopDown 的顺序，从上到下依次复制） */
@@ -2650,7 +2548,7 @@ function AE_Apply(data, f) {
                         report.push("    · 混合模式 " + __bmShort + " 未自动还原（AE 该属性在此环境不可读；" +
                                     "请手动设：「" + origName + "」）");
                     }
-                } else nSkip++;
+                } else { nSkip++; complete = false; }
             }
             /* ★★★ 摆放：插到【文件夹层正上方】，而不是一律移到最顶 ★★★
              *   以前是统一 moveToBeginning()，结果永远落在 index=1，
@@ -2697,7 +2595,9 @@ function AE_Apply(data, f) {
                 /* ★ 遮罩源 = 【目标合成里的文件夹层】（= 原文档那个 名字 合成）。
                    镜像里没有遮罩源文件夹副本（PS 侧做不到，探针已证明），
                    所以这里传 null，让 AE_applyAlphaMatte 用 folderLayer 自己那份源。 */
-                nMatte += AE_applyAlphaMatte(targetComp, folderLayer, madeNames, report, null);
+                var matteCount = AE_applyAlphaMatte(targetComp, folderLayer, madeNames, report, null);
+                if (matteCount !== madeNames.length) complete = false;
+                nMatte += matteCount;
             }
 
             /* ★★ 文件夹的图层样式 ★★
@@ -2726,7 +2626,10 @@ function AE_Apply(data, f) {
            原因：AE 的图层样式走异步工作队列（BEE_WorkQueue），
            如果在做其它图层操作的中途加样式、或者没结算就关工程，
            AE 会在 BEE_WorkQueue_PreCloseProject 处崩溃（用户实测）。 */
-        try { nFx += AE_flushStyleTasks(report); } catch (eFl) { report.push("  ⚠ 样式统一应用出错：" + eFl); }
+        try { nFx += AE_flushStyleTasks(report); } catch (eFl) { complete = false; report.push("  ⚠ 样式统一应用出错：" + eFl); }
+
+        if (nFx < AE_STYLE_TASKS.length || !nHide) complete = false;
+        if (AE_jobScope && complete) AE_markDone(AE_jobScope, f);
 
         /* ★ 收尾：取消所有图层选择，让 AE 回到干净状态（降低关工程崩溃风险） */
         try {
@@ -2743,7 +2646,8 @@ function AE_Apply(data, f) {
             report.push("  （收尾：取消了 " + __deselected + " 个图层的选择）");
         } catch (eDe) {}
     } catch (eAll) {
-        report.push("★ 处理过程中出错：" + eAll);
+        complete = false;
+        report.push("★ 处理过程中出错：" + String(eAll));
         try { if (eAll.line) report.push("  （行 " + eAll.line + "）"); } catch (eL) {}
     } finally {
         /* ★★ 无论如何都要关掉撤销组 ★★
@@ -2779,7 +2683,7 @@ function AE_Apply(data, f) {
        这一大段尾巴（但内存里的数组是全的，所以弹窗是完整的）。
        这里在最后整体重写一遍，保证"正常跑完"的情况下文件是完整的。 */
     try {
-        var __full = head + "\n\n" + report.join("\n") + "\n";
+        var __full = log.join("\n") + "\n\n" + report.join("\n") + "\n";
         var __paths = [AE_RPT.path, AE_RPT.path2];
         for (var __pi = 0; __pi < __paths.length; __pi++) {
             if (!__paths[__pi]) continue;
@@ -2794,10 +2698,11 @@ function AE_Apply(data, f) {
         }
     } catch (eRW) {}
 
-    var msg = head + "\n\n" + report.join("\n");
+    var msg = log.join("\n") + "\n\n" + report.join("\n");
     msg += "\n\n报告文件（主，一定可读）：\n" + AE_RPT.path;
     if (AE_RPT.path2) msg += "\n\n报告文件（次，JSON 旁边）：\n" + AE_RPT.path2;
     /* ★ 静默模式（批量 ae 09）不弹窗，靠报告文件汇总 */
     if (!($.global.AE_HANDOFF_QUIET)) { try { alert(msg); } catch (eA) {} }
+    return AE_jobScope ? complete : true;
 
 }

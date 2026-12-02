@@ -5,6 +5,7 @@
  * 所以整段包进立即执行函数，对外不留任何全局名。
  * -------------------------------------------------------------------------- */
 (function () {
+#include "_共享 对比层.jsxinc"
 
 /* ==========================================================================
  * ps 烘焙所有智能对象.jsx   （v2：进度条 / 无长弹窗 / 支持剪贴蒙版图层）
@@ -90,7 +91,7 @@ var R = {
     unlocked: [], elapsed: 0,
     activeId: -1,
     leftBakeable: -1, leftSkipped: -1, bakeableCount: 0, diffLayerMade: false,
-    errors: [], attrChanged: [], onlyIds: null, visSnap: null, diffCheckBase: null, diffCheckEnd: null,
+    errors: [], notes: [], attrChanged: [], onlyIds: null, visSnap: null, diffCheckBase: null, diffCheckEnd: null,
     origSOMeta: []
 };
 var PLOG = { file: null, path: "", enabled: false };
@@ -184,18 +185,6 @@ function stepMark(text) {
 /* 运行前：把所有"脚本生成的对比层"（以 __对比 开头）的眼睛关掉 */
 /* 盖印前先选中"最上面那个可见图层" —— 活动图层被隐藏时，PS 的"合并可见图层"会拒绝执行，
    导致盖印失败或拿到空/黑结果（这就是对比层全黑的原因）。 */
-function selectTopVisible() {
-    try {
-        var ls = DOC.layers;
-        for (var i = 0; i < ls.length; i++) {
-            var v = true;
-            try { v = (ls[i].visible !== false); } catch (eV) {}
-            if (v) { selectLayer(ls[i]); return true; }
-        }
-        if (ls.length) selectLayer(ls[0]);
-    } catch (e) {}
-    return false;
-}
 
 function hideCompareLayers() {
     var n = 0;
@@ -235,6 +224,7 @@ function main() {
     }
 
     uiOpen();
+    if (batchOn()) OPTIONS.makeDiffLayer = ($.global.PSJSX_DIFF_OK === true);
 
     // 0.5) 只烤选中的：先把选区里的图层 ID 取出来（用 AM layerId 精确解析，不靠索引猜）
     if (OPTIONS.onlyCurrent) {
@@ -541,35 +531,9 @@ function findTopLevelLayerByName(name) {
 }
 
 // 清掉上一次留下的对比图层（避免重复运行越叠越多）
-function removeOldDiffLayer() {
-    var n = 0, guard = 0;
-    var old = findTopLevelLayerByName(OPTIONS.diffLayerName);
-    while (old && guard++ < 20) {
-        try { old.remove(); n++; } catch (e) { break; }
-        old = findTopLevelLayerByName(OPTIONS.diffLayerName);
-    }
-    if (n > 0) plog("（清掉了上次留下的对比图层 " + n + " 个）");
-    return n;
-}
 
 // 把图层设成「差值」：先试 DOM，再试 ActionManager，最后核对一次
-function setDifferenceBlend(layer) {
-    try { layer.blendMode = BlendMode.DIFFERENCE; } catch (e) {}
-    if (isDifferenceBlend(layer)) return true;
-    try {
-        var d = new ActionDescriptor();
-        var r = new ActionReference();
-        r.putIdentifier(charIDToTypeID("Lyr "), getIdOf(layer));
-        d.putReference(charIDToTypeID("null"), r);
-        d.putEnumerated(charIDToTypeID("BlnM"), charIDToTypeID("BlnM"), charIDToTypeID("Diff"));
-        executeAction(charIDToTypeID("setd"), d, DialogModes.NO);
-    } catch (e2) {}
-    return isDifferenceBlend(layer);
-}
 
-function isDifferenceBlend(layer) {
-    try { return ("" + layer.blendMode).toUpperCase().indexOf("DIFFERENCE") >= 0; } catch (e) { return false; }
-}
 // 读"差值模式下"合成图的直方图：返回 {nonZero, maxIdx}
 // nonZero = 非黑像素数；maxIdx = 最深差值（0-255）
 function readDiffHistogram() {
@@ -586,7 +550,7 @@ function readDiffHistogram() {
 // 跑完再测一次，和基准对比给结论
 function checkDiffAfterBake() {
     if (!R.diffLayerMade || !R.diffCheckBase) return;
-    var now = readDiffHistogram();
+    var now = measureStepCompare(R.compareLayer, readDiffHistogram);
     if (!now) return;
     R.diffCheckEnd = now;
     var baseMax = R.diffCheckBase.maxIdx;
@@ -613,7 +577,7 @@ function makeDiffLayer() {
     try {
         try { $.global.PSJSX_DIFF = makeDiffLayerBody; } catch (eG) {}
         if (typeof $.global.PSJSX_DIFF !== "function") { return makeDiffLayerBody(); }
-        DOC.suspendHistory("ps03 建对比层", "diffHookFn()");
+        DOC.suspendHistory("ps03 建对比层", "$.global.PSJSX_DIFF()");
         return true;
     } catch (eH) {
         return makeDiffLayerBody();         // 不支持就退回原样（拆成几步，不影响功能）
@@ -621,9 +585,6 @@ function makeDiffLayer() {
 }
 
 // 被 suspendHistory 以字符串调用（必须在全局作用域里找得到这个名字）
-function diffHookFn() {
-    try { return $.global.PSJSX_DIFF(); } catch (e) { return null; }
-}
 
 /* ★ 建对比层之前的判断（比 batchOn() 细一层）
  * --------------------------------------------------------------------------
@@ -646,68 +607,14 @@ function diffSkipped() {
 
 function makeDiffLayerBody() {
     if (diffSkipped()) return false;   // 批处理不建；ps 00_single 会放行
-    selectTopVisible();
-    removeOldDiffLayer();
-    var countBefore = countLayers(DOC);
-    var histBefore = null;
-    try { histBefore = DOC.activeHistoryState; } catch (eH) {}
-
-    plog("建立对比图层「" + OPTIONS.diffLayerName + "」：盖印当前可见画面 + 混合模式=差值");
     try {
-        // 先选中"最上面的图层"，盖印出来的图层才会落在最顶层
-        var top = null;
-        try { top = DOC.layers[0]; } catch (eT) { top = null; }
-        if (top) { try { selectLayerById(getIdOf(top)); } catch (eS) {} }
-
-        if (!stampVisibleWithDuplicate()) {
-            plog("  （mergeVisible 不行，改用备用方式：拷贝合并 + 原位粘贴）");
-            if (!stampByCopyMerged()) throw new Error("两种盖印方式都失败（mergeVisible / 拷贝合并+粘贴）");
-        }
-
-        var made = null;
-        try { made = DOC.activeLayer; } catch (eA) { made = null; }
-        if (!made) throw new Error("盖印后拿不到活动图层");
-
-        var after = countLayers(DOC);
-        if (after !== countBefore + 1) {
-            throw new Error("盖印后图层数 " + countBefore + " → " + after + "（不是 +1，可能把可见图层合并掉了）");
-        }
-        try { made.name = OPTIONS.diffLayerName; } catch (eN) {}
-
-        // ★ 关键：盖印出来的图层必须移到"文档最顶层"，且不能留在图层组里。
-        //   否则它会被所在组的混合模式/蒙版/剪贴/不透明度再作用一次 → 出现淡淡色差。
-        try {
-            var topL = null;
-            try { topL = DOC.layers[0]; } catch (eT2) { topL = null; }
-            if (topL && getIdOf(topL) !== getIdOf(made)) {
-                made.move(topL, ElementPlacement.PLACEBEFORE);
-            }
-            made = byId(getIdOf(made)) || made;
-        } catch (eMv) { plog("  （移到最顶层失败：" + cleanMsg("" + eMv) + "）"); }
-
-        // 校验：它现在必须是"顶层图层"，不能还在组里
-        var parentIsDoc = false;
-        try { parentIsDoc = (made.parent === DOC); } catch (eP2) { parentIsDoc = false; }
-        if (!parentIsDoc) {
-            throw new Error("对比图层没能移到文档最顶层（可能还在图层组里），已放弃并撤掉该图层");
-        }
-        // 差值必须设上：设不上就撤掉这一层 —— 否则它会是一张盖住全图的不透明层
-        if (!setDifferenceBlend(made)) {
-            try { made.remove(); } catch (eRM) {}
-            throw new Error("没法把对比图层设成「差值」混合模式，已撤掉该图层");
-        }
-
-        /* ★ 建完立刻关掉对比层的眼睛：
-           它是全屏 DIFFERENCE（差值）层，可见时整个画面颜色会彻底变样，
-           自动流水线里绝不能留着（用户确认：自动关掉，想看时手动点开）。 */
-        try { made.visible = false; } catch (eVis) {}
-
+        R.compareLayer = createStepCompare(DOC, OPTIONS.diffLayerName);
         R.diffLayerMade = true;
         plog("  ✓ 已建立（最顶层，混合模式=差值）");
 
         // 数值自检：差值模式下，画面应该是纯黑；不完全黑也正常，那是盖印本身的舍入噪声。
         // 把这个数记成"基准"，跑完再测一次做对比，就能判断烘焙到底有没有改变像素。
-        var base = readDiffHistogram();
+        var base = measureStepCompare(R.compareLayer, readDiffHistogram);
         if (base) {
             R.diffCheckBase = base;
             if (base.nonZero === 0) {
@@ -722,11 +629,6 @@ function makeDiffLayerBody() {
         }
         return true;
     } catch (e) {
-        // 回滚到操作前的历史状态，绝不留下"可见图层被吃掉"的后果
-        try {
-            if (histBefore && DOC.activeHistoryState !== histBefore) DOC.activeHistoryState = histBefore;
-            plog("  （已回滚到操作前的历史状态）");
-        } catch (eR) {}
         plog("  ✗ 建立对比图层失败：" + cleanMsg("" + e));
         R.errors.push("建立对比图层失败（不影响烘焙）：" + cleanMsg("" + e));
         return false;
@@ -734,41 +636,8 @@ function makeDiffLayerBody() {
 }
 
 // 备用盖印：全选 → 拷贝合并 → 原位粘贴（之后会被移到最顶层）
-function stampByCopyMerged() {
-    try {
-        DOC.selection.selectAll();
-        var evCopy = sid("copyMerged");
-        if (evCopy === false) return false;
-        executeAction(evCopy, new ActionDescriptor(), DialogModes.NO);
-
-        var evPaste = sid("paste");
-        if (evPaste === false) return false;
-        var d = new ActionDescriptor();
-        var kInPlace = sid("inPlace");
-        if (kInPlace !== false) d.putBoolean(kInPlace, true);
-        executeAction(evPaste, d, DialogModes.NO);
-
-        try { DOC.selection.deselect(); } catch (eD) {}
-        return true;
-    } catch (e) {
-        plog("  （备用盖印也出错：" + cleanMsg("" + e) + "）");
-        return false;
-    }
-}
 
 // 盖印可见图层（= Ctrl+Shift+Alt+E；duplicate:true 表示"盖印"而不是"合并"）
-function stampVisibleWithDuplicate() {
-    var evt = sid("mergeVisible");
-    if (evt === false) return false;
-    try {
-        var d = new ActionDescriptor();
-        d.putBoolean(sid("duplicate"), true);
-        executeAction(evt, d, DialogModes.NO);
-        return true;
-    } catch (e) {
-        return false;
-    }
-}
 
 /* ---------- 全文可见性快照 + 收尾校验还原 ----------
  * 原则：脚本绝不改变任何图层的"眼睛"。中途万一被 PS 副作用改掉，收尾时还原并报告。 */
@@ -802,6 +671,7 @@ function collectSmartObjects() {
     walkLayers(DOC, function (layer, path) {
         var id = getIdOf(layer);
         if (id < 0) return;
+        if (layer.typename !== "ArtLayer" || layer.kind !== LayerKind.SMARTOBJECT) return;
         var desc = getLayerDescriptor(id);
         if (!desc) return;
         var keySet = {};
@@ -818,7 +688,7 @@ function collectSmartObjects() {
             return;
         }
         // 特殊结构：先记下来（报告里会写清楚），高级混合这类默认跳过
-        var traits = specialTraits(getLayerDescriptor(id), keySet);
+        var traits = specialTraits(desc, keySet);
         if (OPTIONS.skipAdvancedBlending && traits.hard.length > 0) {
             R.skipped.push({ path: path, why: "高级混合类，单独烘焙会改观感 → 已跳过（" + traits.hard.join("、") + "）" });
             return;
@@ -1302,10 +1172,7 @@ function countSmartObjectsLeft() {
     walkLayers(DOC, function (layer) {
         var id = getIdOf(layer);
         if (id < 0) return;
-        var d = getLayerDescriptor(id);
-        var ks = {};
-        try { collectKeyNames(d, ks, 2); } catch (e) {}
-        if (!isSmartObject(ks)) return;
+        if (layer.typename !== "ArtLayer" || layer.kind !== LayerKind.SMARTOBJECT) return;
         if (skipReasonFor(layer)) skipped++; else bakeable++;
     });
     return { bakeable: bakeable, skipped: skipped };
@@ -1351,7 +1218,8 @@ function walkAll(container, cb) {
     }
 }
 
-function byId(id) {
+function byId(id) { return lookupStepLayer(DOC, id, findLayerByWalk); }
+function findLayerByWalk(id) {
     var found = null;
     walkAll(DOC, function (l) {
         if (found) return;

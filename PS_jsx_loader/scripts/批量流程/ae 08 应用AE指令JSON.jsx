@@ -1,7 +1,7 @@
 // ===========================================================================
 // ae 08 应用AE指令JSON
 // ---------------------------------------------------------------------------
-// 【最简入口】：只做一件事 —— 让你选一个 _ae.json，然后交给引擎处理。
+// 【最简入口】：只做一件事 —— 定位导入 PSD 对应的 _ae.json，然后交给引擎处理。
 //
 // 标准用法（一步到位，不依赖任何目录枚举）：
 //   1. 引擎路径已写死在下面的 ENGINE_PATH 里（通常不用改）
@@ -12,7 +12,7 @@
 //   文件 > 导入 > 文件 -> 选 psd/psb
 //     Import Kind: Composition - Retain Layer Sizes
 //     勾上 Editable Layer Styles
-//   然后跑本脚本，选同一份文件旁边的 <原名>_ae.json
+//   然后跑本脚本，自动读取路径文字层或同目录的 <原名>_ae.json
 //
 // ★ 为什么不"自动找引擎"：实测某些 AE 环境下 getFiles() 返回的 .name 是
 //   URL 编码的（ae_lib%20%E5%BC%95%E6%93%8E_...），中文匹配永远失败，
@@ -36,9 +36,48 @@ try {
     }
 } catch (eArg) {}
 
+// 优先限定在当前合成及其预合成内；多个候选时交给用户选择。
+function locateJson(project) {
+    if (!project) return "";
+    var visited = {}, hits = {}, count = 0, path = "";
+    function add(file) {
+        if (!file || !file.exists) return;
+        var k = file.fsName.toLowerCase();
+        if (!hits[k]) { hits[k] = true; count++; path = file.fsName; }
+    }
+    function visit(item) {
+        if (!item || visited[item.id]) return;
+        visited[item.id] = true;
+        if (item instanceof CompItem) {
+            for (var j = 1; j <= item.numLayers; j++) {
+                var layer = item.layer(j);
+                if (layer.name.indexOf("__AE_JSON") === 0) {
+                    try {
+                        var value = layer.property("ADBE Text Properties").property("ADBE Text Document").value;
+                        var text = value.text.replace(/^\s+|\s+$/g, "");
+                        if (text) add(File(text));
+                    } catch (ignored) {}
+                }
+                var source = null;
+                try { source = layer.source; } catch (ignoredSource) {}
+                visit(source);
+            }
+        } else if (item instanceof FootageItem) {
+            var f = item.file;
+            if (f && /\.ps[db]$/i.test(f.fsName))
+                add(File(f.fsName.replace(/\.ps[db]$/i, "_ae.json")));
+        }
+    }
+    visit(project.activeItem);
+    if (!count) {
+        for (var i = 1; i <= project.numItems; i++) visit(project.item(i));
+    }
+    return count === 1 ? path : "";
+}
+if (!jsonPath) jsonPath = locateJson(app.project);
 if (!jsonPath) {
-    var jf = File.openDialog("选择 ps 07 生成的 _ae.json", "*.json");
-    if (!jf) { alert("没有选择 JSON，已取消。"); return; }
+    var jf = File.openDialog("未能唯一定位 JSON，请选择这份 PSD 对应的 _ae.json", "*.json");
+    if (!jf) return;
     jsonPath = jf.fsName;
 }
 
@@ -85,7 +124,7 @@ if (!eng) {
 }
 
 /* ---------------- 3) 加载引擎 ---------------- */
-try { $.global.AE_HANDOFF_JSON = jsonPath; } catch (eG) {}
+
 
 try {
     $.evalFile(eng);
@@ -96,10 +135,17 @@ try {
 
 /* ---------------- 4) 跑 ---------------- */
 try {
-    if (typeof AEHandoffRun === "function") AEHandoffRun();
+    var previousJson = $.global.AE_HANDOFF_JSON;
+    var previousQuiet = $.global.AE_HANDOFF_QUIET;
+    $.global.AE_HANDOFF_QUIET = true;
+    $.global.AE_HANDOFF_JSON = jsonPath;
+    if (typeof AEHandoffRun === "function") AEHandoffRun(true);
     else alert("引擎里没有找到 AEHandoffRun() 入口。");
 } catch (eRun) {
     alert("执行失败：\n" + eRun);
+} finally {
+    $.global.AE_HANDOFF_JSON = previousJson;
+    $.global.AE_HANDOFF_QUIET = previousQuiet;
 }
 
 })();

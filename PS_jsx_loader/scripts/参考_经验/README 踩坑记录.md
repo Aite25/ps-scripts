@@ -935,6 +935,10 @@ canSetEnabled=false 时对参数 setValue 会崩。顺序必须是：
 ## 二十一、★ 图层样式命令"时灵时不灵"—— 目前只能这么对付
 
 这是 2026-11-30 折腾最久的一个坑。**先给结论：这不是代码问题，也不是"必须先预热"，而是 AE 会话的问题，成因尚未定位。**
+> ✅ **2026-12-02 已查清**：真正的成因是「图层样式子菜单是懒加载的」。
+> 详细机制、两条绕过办法（.ffx 预设 / Win32 划开菜单）见
+> **《AE 图层样式初始化绕过.md》**（同目录）。
+> 一句话：**不需要加样式，只要让「图层 > 图层样式」子菜单显示过一次**，executeCommand 就全都能用。
 
 ### 证据（同一天，同一台机器，同一份代码）
 
@@ -1026,3 +1030,64 @@ if (walk.length > 0 && walk[walk.length - 1] === nm) walk.pop();   // 最后一�
 layerEffects 不只出现在 kind === "folderStyles" 的 op 上，
 olderMask 的 op 也会带（	ri_02、组 188 就是这样）。
 遍历时应该按「**有 layerEffects 就算**」来收集，而不是按 kind 过滤。
+
+---
+
+## 二十三、批处理里 ps 07 的 JSON 会落在【源目录】、用【源名字】
+
+### 现象
+
+ps 00 跑完，输出目录里有 猛钳-精一_已处理.psd，但**没有** 猛钳-精一_已处理_ae.json。
+JSON 跑去哪了？在**源目录**：seperate psd\猛钳-精一_ae.json。
+
+### 原因：批处理的顺序
+
+`
+ps 00 主循环
+  ├─ runStep(... ps 07 ...)   ← 此刻文档还是【打开的源文件】
+  │     ps 07 用 DOC.path + DOC.name 算 JSON 路径
+  │     → seperate psd\猛钳-精一_ae.json      （源目录 + 源名字）
+  ├─ saveDoc(doc, file)
+  │     doc.saveAs(<输出目录>/<源名>_已处理.psb)  ← 这里才换目录、加后缀
+  │     （PhotoshopSaveOptions 是 PSD 格式，PS 会把扩展名改回 .psd）
+  └─ doc.close()
+`
+
+两处不一致：**目录**（源 vs 输出）+ **文件名**（少 _已处理）。
+
+**别怀疑是 ps 07 改坏了** —— 它一直就是"写到文档同级"，只是批处理让"文档同级"在写的那一刻还是源目录。
+
+### 判定证据（很快能查）
+
+- JSON 里的 doc.name 是**源名字**（猛钳-精一.psd，不是 猛钳-精一_已处理.psd）
+- JSON 的修改时间比输出 PSD **早 1 秒左右**
+- 源目录里能同时找到 N 个 _ae.json，正好对应 N 个源 PSD
+
+### 修复（2026-12-02 已实施）
+
+ps 00 在**跑步骤之前**把目标路径塞进全局：
+
+`js
+$.global.PSJSX_AE_JSON_TARGET = outFolderFor(file) + "/" + 源名 + OPTIONS.suffix + "_ae.json";
+`
+
+ps 07 优先用它：
+
+`js
+var __targetOverride = $.global.PSJSX_AE_JSON_TARGET || "";
+if (__targetOverride) dest = File(__targetOverride);
+else dest = File(baseDir + "/" + DOC.name去扩展 + "_ae.json");   // 手动单跑时的老逻辑
+`
+
+要点：
+- 名字规则必须和 destFor() 一致（<源名><后缀>_ae.json），否则还是对不上
+- unStep 用 $.evalFile，同一个引擎，$.global 能传过去
+- **覆盖模式**（saveMode=overwrite）不设这全局，让 ps 07 按老办法写到源文件旁边
+- 每份文件跑完清掉这个全局，别污染下一次（尤其是之后手动单跑）
+
+好处：__AE_JSON 文字层里写的路径也一起对了，不会出现"JSON 搬走了、文字层还指着旧位置"。
+
+### 旧数据的补救
+
+把源目录的 <源名>_ae.json **复制**（别移动）到输出目录、改名 <源名><后缀>_ae.json 即可。
+注意别覆盖输出目录里已有的 —— 若已有但比结果 PSD 还旧，那份也可能已经过期，建议对它单独重跑一次 ps 07。

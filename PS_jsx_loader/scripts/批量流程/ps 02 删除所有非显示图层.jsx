@@ -5,6 +5,7 @@
  * 所以整段包进立即执行函数，对外不留任何全局名。
  * -------------------------------------------------------------------------- */
 (function () {
+#include "_共享 对比层.jsxinc"
 
 /* ==========================================================================
  * 删除所有非显示图层（连剪贴链 / 整组）
@@ -151,18 +152,6 @@ function stepMark(text) {
 /* 运行前：把所有"脚本生成的对比层"（以 __对比 开头）的眼睛关掉 */
 /* 盖印前先选中"最上面那个可见图层" —— 活动图层被隐藏时，PS 的"合并可见图层"会拒绝执行，
    导致盖印失败或拿到空/黑结果（这就是"02 的对比层全黑"的原因）。 */
-function selectTopVisible() {
-    try {
-        var ls = DOC.layers;
-        for (var i = 0; i < ls.length; i++) {
-            var v = true;
-            try { v = (ls[i].visible !== false); } catch (eV) {}
-            if (v) { selectLayer(ls[i]); return true; }
-        }
-        if (ls.length) selectLayer(ls[0]);
-    } catch (e) {}
-    return false;
-}
 function hideCompareLayers() {
     var n = 0;
     walk(DOC, function (L) {
@@ -183,6 +172,7 @@ function main() {
     if (OPTIONS.askOptions && !askDialog()) return;
     stepMark("OK");   // ★ 先记成功；出错时会被覆盖成 FAIL
     savePrefs();
+    if (batchOn()) OPTIONS.makeDiffLayer = ($.global.PSJSX_DIFF_OK === true);
 
     pbOpen("删除非显示图层", countAll(DOC));
 
@@ -201,6 +191,9 @@ function main() {
     /* ★ 整批删除包进【一个】历史步骤，Ctrl+Z 一次全撤。
        结构照 ps 01 那样写清楚（原来是压在一行的，容易出问题）。
        两条路都会在日志里留痕，方便确认到底走的哪条。 */
+    var pixelCheck = DOC.mode === DocumentMode.RGB && DOC.bitsPerChannel !== BitsPerChannelType.THIRTYTWO;
+    var beforePixels = pixelCheck ? renderPixels() : null;
+    var beforeDelete = DOC.activeHistoryState;
     var histOK = false;
     /* ★ 诊断：记录历史步数，确认删除到底有没有被包住 */
     var __hBefore = -1, __hAfter = -1, __hookIsFn = false;
@@ -262,11 +255,69 @@ function main() {
         }
     } catch (eL1) {}
 
+    if (beforePixels && (RESULT.delLayers || RESULT.delGroups) && renderPixels() !== beforePixels) {
+        DOC.activeHistoryState = beforeDelete;
+        checkedPixels = beforePixels;
+        try {
+            doDelete();
+            if (renderPixels() !== beforePixels) throw Error("删除后像素校验未通过");
+        } catch (error) {
+            DOC.activeHistoryState = beforeDelete;
+            throw error;
+        } finally { checkedPixels = null; }
+        stepMark("OK|因删除会改变画面而保留：" + RESULT.pixelKept.join(" / "));
+    }
     showResult();
 }
 
 /* 被 suspendHistory 以字符串调用 */
+var checkedPixels;
+function renderPixels() {
+    var f = File(Folder.temp + "/ps02_" + DOC.id + "_" + (new Date()).getTime() + ".png");
+    var merged = DOC.duplicate("PS02 合成校验", true);
+    try {
+        var opt = new PNGSaveOptions();
+        opt.compression = 1;
+        merged.saveAs(f, opt, true);
+        f.encoding = "BINARY";
+        if (!f.open("r")) throw Error("不能读取校验图");
+        f.seek(8);
+        var parts = [];
+        while (!f.eof) {
+            var header = f.read(8);
+            if (header.length !== 8) break;
+            var length = ((header.charCodeAt(0)*256 + header.charCodeAt(1))*256
+                          + header.charCodeAt(2))*256 + header.charCodeAt(3);
+            var kind = header.substr(4);
+            if (kind === "IDAT" || kind === "IHDR") parts.push(f.read(length));
+            else f.seek(length, 1);
+            f.seek(4, 1);
+            if (kind === "IEND") break;
+        }
+        if (parts.length < 2) throw Error("校验图缺少图像数据");
+        return parts.join("");
+    } finally {
+        f.close();
+        if (f.exists) f.remove();
+        merged.close(SaveOptions.DONOTSAVECHANGES);
+    }
+}
+function deleteSet(layers, group) {
+    var state, names = [], lc = RESULT.delLayers, gc = RESULT.delGroups;
+    if (checkedPixels) state = DOC.activeHistoryState;
+    for (var i = 0; i < layers.length; i++) {
+        if (checkedPixels) names.push(safeName(layers[i]));
+        if (group) removeGroupSafely(layers[i]); else removeLayerSafely(layers[i]);
+    }
+    if (checkedPixels && renderPixels() !== checkedPixels) {
+        DOC.activeHistoryState = state;
+        RESULT.delLayers = lc;
+        RESULT.delGroups = gc;
+        RESULT.pixelKept.push(names.join(" / "));
+    }
+}
 function doDelete() {
+    RESULT.pixelKept = [];
     RESULT.delLayers = 0; RESULT.delGroups = 0; RESULT.chains = 0; RESULT.chainKept = 0; RESULT.chainKeptNames = []; RESULT.unlocked = 0; RESULT.blocked = [];
     sweep(DOC);
 }
@@ -301,7 +352,7 @@ function sweep(container) {
 
         // ---- 不可见 ----
         if (isGroup(L)) {
-            removeGroupSafely(L);                  // 隐藏的组：整组删
+            deleteSet([L], true);                  // 隐藏的组：整组删
             continue;
         }
 
@@ -329,9 +380,7 @@ function sweep(container) {
         toDelete.push(L);                          // 加基底自己
         if (chain.length > 0) RESULT.chains++;
 
-        for (var k = 0; k < toDelete.length; k++) {
-            removeLayerSafely(toDelete[k]);
-        }
+        deleteSet(toDelete, false);
     }
 }
 
@@ -473,7 +522,7 @@ function makeDiff() {
     try {
         try { $.global.PSJSX_DIFF = makeDiffBody; } catch (eG) {}
         if (typeof $.global.PSJSX_DIFF !== "function") { makeDiffBody(); return; }
-        DOC.suspendHistory("ps02 建对比层", "diffHookFn()");
+        DOC.suspendHistory("ps02 建对比层", "$.global.PSJSX_DIFF()");
     } catch (eH) {
         makeDiffBody();                     // 不支持就退回原样（拆成几步，不影响功能）
     }
@@ -501,43 +550,15 @@ function diffSkipped() {
 function makeDiffBody() {
     if (diffSkipped()) return;         // 批处理不建；ps 00_single 会放行
     try {
-        clearOldDiff();
-        selectTopVisible();
-        if (!stampVisible()) throw new Error("盖印可见图层失败（mergeVisible 与备用方式都不行）");
-
-        var made = DOC.activeLayer;
-        try { made.name = OPTIONS.diffName; } catch (eN) {}
-        try {
-            var t2 = DOC.layers[0];
-            if (getId(t2) !== getId(made)) made.move(t2, ElementPlacement.PLACEBEFORE);
-        } catch (eM) {}
-        made = byId(getId(made)) || made;
-        if (made.parent !== DOC) throw new Error("对比图层没能移到文档最顶层（可能还在图层组里）");
-
-        try {
-            made.blendMode = BlendMode.DIFFERENCE;
-        } catch (eB) {
-            try { made.remove(); } catch (eB2) {}
-            throw new Error("没法设成差值混合模式，已撤掉这个图层");
-        }
-        /* ★ 建完立刻关掉对比层的眼睛：
-           它是全屏 DIFFERENCE（差值）层，可见时会让整个画面颜色彻底变样，
-           自动流水线里绝不能留着（用户确认：自动关掉，想看时手动点开）。 */
-        try { made.visible = false; } catch (eVis) {}
-        /* ★ 回读确认真的关上了（排查"跑完对比层还亮着"用） */
-        try { RESULT.diffEye = (made.visible === false) ? "已关" : "★ 还是亮的"; }
-        catch (eVR) { RESULT.diffEye = "读不出来"; }
+        RESULT.compareLayer = createStepCompare(DOC, OPTIONS.diffName);
         RESULT.diffMade = true;
-        RESULT.diffBase = readHist();
+        RESULT.diffBase = measureStepCompare(RESULT.compareLayer, readHist);
     } catch (e) {
         RESULT.diffWhy = cleanMsg("" + e);
     }
 }
 
 /* 被 suspendHistory 以字符串调用（必须在全局作用域里找得到这个名字） */
-function diffHookFn() {
-    try { return $.global.PSJSX_DIFF(); } catch (e) { return null; }
-}
 
 function clearOldDiff() {
     var guard = 0;
@@ -547,36 +568,8 @@ function clearOldDiff() {
     } catch (e2) {}
 }
 
-function stampVisible() {
-    if (tryStampMergeVisible()) return true;
-    return tryStampCopyMerged();
-}
 
-function tryStampMergeVisible() {
-    try {
-        var d = new ActionDescriptor();
-        d.putBoolean(charIDToTypeID("Dplc"), true);
-        executeAction(charIDToTypeID("MrgV"), d, DialogModes.NO);
-        return true;
-    } catch (e) { return false; }
-}
 
-function tryStampCopyMerged() {
-    try {
-        DOC.selection.selectAll();
-        var evC = sid("copyMerged");
-        if (evC === false) return false;
-        executeAction(evC, new ActionDescriptor(), DialogModes.NO);
-        var evP = sid("paste");
-        if (evP === false) return false;
-        var d = new ActionDescriptor();
-        var kIn = sid("inPlace");
-        if (kIn !== false) d.putBoolean(kIn, true);
-        executeAction(evP, d, DialogModes.NO);
-        try { DOC.selection.deselect(); } catch (eD) {}
-        return true;
-    } catch (e) { return false; }
-}
 
 function readHist() {
     try {
@@ -636,6 +629,7 @@ function showResult() {
     msg += "\n· 图层组 " + RESULT.delGroups + " 个";
     if (RESULT.chains > 0) msg += "\n· 连带删掉的剪贴链 " + RESULT.chains + " 条（基底不可见，链上的剪贴层一起删）";
     if (RESULT.chainKept > 0) msg += "\n· ★ 保留了 " + RESULT.chainKept + " 条剪贴链（链上有可见层，删了会损坏画面）";
+    if (RESULT.pixelKept && RESULT.pixelKept.length) msg += "\n像素校验保留：" + RESULT.pixelKept.join(" / ");
     if (RESULT.unlocked > 0) msg += "\n· 为删掉被锁定的组，额外解锁了 " + RESULT.unlocked + " 个图层";
     if (RESULT.blocked.length > 0) msg += "\n⚠ " + RESULT.blocked.length + " 个删不掉（已跳过）：" + RESULT.blocked.slice(0, 5).join(" / ");
     if (RESULT.clipFixed.length > 0) msg += "\n⚠ 有剪贴关系发生变化，已记录：" + RESULT.clipFixed.slice(0, 3).join("；");
@@ -760,6 +754,7 @@ try {
 try {
     main();
 } catch (eMain) {
+    stepMark("FAIL|" + eMain);
     try {
         var __ln = ""; try { __ln = eMain.line; } catch (eL) {}
         var __fn = ""; try { __fn = eMain.fileName; } catch (eF) {}

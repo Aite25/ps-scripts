@@ -1,0 +1,87 @@
+﻿// PS02–PS07 共用。调用方的立即执行函数提供私有作用域。
+function createStepCompare(doc, name) {
+    var oldSelection = doc.activeLayer.id;
+    var history = doc.activeHistoryState;
+    function clean(container) {
+        for (var i = container.layers.length - 1; i >= 0; i--) {
+            var layer = container.layers[i];
+            if (layer.name === name) layer.remove();
+            else if (layer.name.indexOf("__对比") === 0) {
+                if (layer.visible) layer.visible = false;
+            } else if (layer.typename === "LayerSet") clean(layer);
+        }
+    }
+    try {
+        clean(doc);
+        var container = doc;
+        var first = doc.layers[0];
+        if (doc.layers.length === 1 && first.typename === "LayerSet") {
+            var ref = new ActionReference();
+            var key = stringIDToTypeID("artboardEnabled");
+            ref.putIdentifier(stringIDToTypeID("layer"), first.id);
+            var desc = executeActionGet(ref);
+            if (desc.hasKey(key) && desc.getBoolean(key)) container = first;
+        }
+        var merged = doc.duplicate("临时合成对比", true);
+        var made;
+        try {
+            made = merged.activeLayer.duplicate(doc, ElementPlacement.PLACEATBEGINNING);
+        } finally {
+            merged.close(SaveOptions.DONOTSAVECHANGES);
+            app.activeDocument = doc;
+        }
+        if (container.layers[0].id !== made.id)
+            made.move(container.layers[0], ElementPlacement.PLACEBEFORE);
+        if (container.layers[0].id !== made.id) throw new Error("对比层未能移到最上方");
+        made.name = name;
+        made.blendMode = BlendMode.DIFFERENCE;
+        made.visible = false;
+        if (made.blendMode !== BlendMode.DIFFERENCE || made.visible)
+            throw new Error("对比层状态校验失败");
+        return made;
+    } catch (e) {
+        doc.activeHistoryState = history;
+        throw e;
+    } finally {
+        try {
+            var sel = new ActionDescriptor();
+            var target = new ActionReference();
+            target.putIdentifier(stringIDToTypeID("layer"), oldSelection);
+            sel.putReference(stringIDToTypeID("null"), target);
+            sel.putBoolean(stringIDToTypeID("makeVisible"), false);
+            executeAction(stringIDToTypeID("select"), sel, DialogModes.NO);
+        } catch (ignored) {}
+    }
+}
+
+function measureStepCompare(layer, readHistogram) {
+    layer.visible = true;
+    try { return readHistogram(); }
+    finally { layer.visible = false; }
+}
+
+// 按 ID 找到父组，只扫描直接子层。每次回读 parentLayerID，兼容移动、删除和历史回退。
+function lookupStepLayer(doc, id, fallback) {
+    if (id < 0) return null;
+    var s = stringIDToTypeID, ref = new ActionReference();
+    ref.putProperty(s("property"), s("parentLayerID"));
+    ref.putIdentifier(s("layer"), id);
+    ref.putIdentifier(s("document"), doc.id);
+    var parentId;
+    try { parentId = executeActionGet(ref).getInteger(s("parentLayerID")); }
+    catch (e) { return fallback(id); }
+    var cache = lookupStepLayer.cache || (lookupStepLayer.cache = {});
+    var hit = cache[id];
+    if (hit && hit.parentId === parentId) {
+        try { if (hit.layer.id === id) return hit.layer; } catch (stale) {}
+    }
+    var parent = parentId < 1 ? doc : lookupStepLayer(doc, parentId, fallback);
+    if (!parent) return fallback(id);
+    var layers = parent.layers;
+    for (var i = 0; i < layers.length; i++) {
+        var l = layers[i];
+        cache[l.id] = { layer: l, parentId: parentId };
+        if (l.id === id) return l;
+    }
+    return fallback(id);
+}

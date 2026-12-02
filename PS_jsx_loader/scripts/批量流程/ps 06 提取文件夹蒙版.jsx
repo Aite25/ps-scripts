@@ -33,6 +33,7 @@
  * ========================================================================== */
 
 (function () {
+#include "_共享 对比层.jsxinc"
 
 var OPTIONS = {
     // 运行前弹"选项面板"（和 01~05 一样的行为）。批处理模式（PSJSX_BATCH）下自动不弹。
@@ -904,7 +905,8 @@ function walk(container, fn) {
     } catch (e) {}
 }
 
-function byId(id) {
+function byId(id) { return lookupStepLayer(DOC, id, findLayerByWalk); }
+function findLayerByWalk(id) {
     var found = null;
     if (id < 0) return null;
     walk(DOC, function (L) { if (found === null && getId(L) === id) found = L; });
@@ -1341,6 +1343,7 @@ try {
 
             clearStopFlag();   // ★ 启动前清掉上次残留的停止信号
             stepMark("OK");   // ★ 先记成功，出错时会被覆盖成 FAIL
+            if (!batchOn() || $.global.PSJSX_DIFF_OK === true) createStepCompare(DOC, "__对比 06-提取文件夹蒙版前(差值)");
             SNAP = snapshotEyes();
 
             var had = false;

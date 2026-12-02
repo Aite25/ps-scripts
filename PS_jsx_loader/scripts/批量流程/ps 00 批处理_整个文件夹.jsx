@@ -180,6 +180,32 @@ function processOne(file, idx, total) {
        导致整文件夹批处理一份对比层都没有）。 */
     try { $.global.PSJSX_DIFF_OK = (OPTIONS.keepDiff === true); } catch (eDOK0) {}
     plog("    对比层：" + (OPTIONS.keepDiff ? "保留（每步建一张差值层，默认关灯）" : "不建"));
+
+        /* ★★★ 告诉 ps 07：JSON 要写到【最终结果旁边】，不要写在源目录 ★★★
+         * 为什么必须这样做（2026-12-02 踩到）：
+         *   ps 00 的顺序是"先跑全部步骤，最后 saveDoc() 才另存到输出目录并加后缀"。
+         *   而 ps 07 写 JSON 用的是【当前文档】的路径和名字 —— 那时文档还是源文件，
+         *   于是 JSON 落在源目录、用源名字（如 seperate psd\猛钳-精一_ae.json），
+         *   跟最终结果 psd m test\猛钳-精一_已处理.psd 目录和名字都对不上。
+         * 这里提前算好目标路径塞进全局，ps 07 检测到就直接用。
+         * 名字规则必须和 destFor() 一致：<源名><后缀>_ae.json（放在输出目录）。 */
+        try {
+            if (OPTIONS.saveMode === "overwrite") {
+                $.global.PSJSX_AE_JSON_TARGET = "";   /* 覆盖模式：跟源文件同目录同名，ps 07 自己算 */
+            } else {
+                var __outF = outFolderFor(file);
+                if (__outF) {
+                    var __base = file.name.replace(/\.(psd|psb)$/i, "");
+                    $.global.PSJSX_AE_JSON_TARGET = __outF.fsName + "/" + __base + OPTIONS.suffix + "_ae.json";
+                    plog("    JSON 目标：" + $.global.PSJSX_AE_JSON_TARGET);
+                } else {
+                    $.global.PSJSX_AE_JSON_TARGET = "";
+                }
+            }
+        } catch (eJt0) {
+            try { $.global.PSJSX_AE_JSON_TARGET = ""; } catch (eJt1) {}
+            plog("    ! 设置 JSON 目标失败（ps 07 会按老办法写到源目录）：" + eJt0);
+        }
         var steps = [];
         var backedUp = false;
         var skippedRest = false;   // ★ 是否因为某一步失败而跳过了剩余步骤
@@ -290,6 +316,7 @@ function processOne(file, idx, total) {
         RESULT.done++;
         try { doc.close(SaveOptions.DONOTSAVECHANGES); } catch (eC) {}
         doc = null;
+        try { $.global.PSJSX_AE_JSON_TARGET = ""; } catch (eJC) {}   /* ★ 清掉，别影响下一次运行 */
         forceLogFlush();   // ★ 每份文件结束立刻落盘
     } catch (e) {
         RESULT.failed.push(nm + "：" + cleanMsg("" + e));

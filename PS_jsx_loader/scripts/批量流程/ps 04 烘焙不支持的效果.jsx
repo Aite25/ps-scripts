@@ -16,6 +16,7 @@
  * ========================================================================== */
 
 (function () {
+#include "_共享 对比层.jsxinc"
 
 var OPTIONS = {
     askOptions: true,
@@ -44,7 +45,7 @@ function main() {
     //   一弹窗整批就会卡在那里等人点（实测卡了 17 小时，其它脚本都有这个判断，这个漏了）
     if (batchOn()) {
         OPTIONS.askOptions = false;
-        OPTIONS.makeDiffLayer = false;
+        OPTIONS.makeDiffLayer = ($.global.PSJSX_DIFF_OK === true);
     } else {
         loadPrefs();
         if (OPTIONS.askOptions && !askDialog()) return;
@@ -252,7 +253,7 @@ function makeDiff() {
     try {
         try { $.global.PSJSX_DIFF = makeDiffBody; } catch (eG) {}
         if (typeof $.global.PSJSX_DIFF !== "function") { makeDiffBody(); return; }
-        DOC.suspendHistory("ps04 建对比层", "diffHookFn()");
+        DOC.suspendHistory("ps04 建对比层", "$.global.PSJSX_DIFF()");
     } catch (eH) {
         makeDiffBody();                     // 不支持就退回原样（拆成几步，不影响功能）
     }
@@ -279,30 +280,10 @@ function diffSkipped() {
 
 function makeDiffBody() {
     if (diffSkipped()) return;         // 批处理不建；ps 00_single 会放行
-    selectTopVisible();
     try {
-        clearOldDiff();
-        selectById(getId(DOC.layers[0]));
-        if (!stampVisible()) throw new Error("盖印失败（mergeVisible 与备用方式都不行）");
-
-        var made = DOC.activeLayer;
-        try { made.name = OPTIONS.diffName; } catch (eN) {}
-        try {
-            var top = DOC.layers[0];
-            if (getId(top) !== getId(made)) made.move(top, ElementPlacement.PLACEBEFORE);
-        } catch (eM) {}
-        made = byId(getId(made)) || made;
-        if (made.parent !== DOC) throw new Error("对比图层没能移到文档最顶层");
-
-        try { made.blendMode = BlendMode.DIFFERENCE; }
-        catch (eB) { try { made.remove(); } catch (eB2) {} throw new Error("设差值失败"); }
-
-        /* ★ 建完立刻关掉对比层的眼睛：
-           它是全屏 DIFFERENCE（差值）层，可见时会让整个画面颜色彻底变样，
-           自动流水线里绝不能留着（用户确认：自动关掉，想看时手动点开）。 */
-        try { made.visible = false; } catch (eVis) {}
+        R.compareLayer = createStepCompare(DOC, OPTIONS.diffName);
         R.diffMade = true;
-        R.diffBase = readHist();
+        R.diffBase = measureStepCompare(R.compareLayer, readHist);
         if (R.diffBase) {
             plog("对比图层已建（最顶层，差值）。基准：非黑 " + R.diffBase.nonZero + " 个，最深 " + R.diffBase.maxIdx + "/255");
         }
@@ -313,40 +294,8 @@ function makeDiffBody() {
 }
 
 /* 被 suspendHistory 以字符串调用（必须在全局作用域里找得到这个名字） */
-function diffHookFn() {
-    try { return $.global.PSJSX_DIFF(); } catch (e) { return null; }
-}
 
-function clearOldDiff() {
-    var guard = 0;
-    try {
-        var L = findByName(DOC, OPTIONS.diffName);
-        while (L && guard < 20) { try { L.remove(); } catch (e) {} L = findByName(DOC, OPTIONS.diffName); guard++; }
-    } catch (e2) {}
-}
 
-function stampVisible() {
-    try {
-        var d = new ActionDescriptor();
-        d.putBoolean(charIDToTypeID("Dplc"), true);
-        executeAction(charIDToTypeID("MrgV"), d, DialogModes.NO);
-        return true;
-    } catch (e1) {}
-    try {
-        DOC.selection.selectAll();
-        var evC = sid("copyMerged");
-        if (evC === false) return false;
-        executeAction(evC, new ActionDescriptor(), DialogModes.NO);
-        var evP = sid("paste");
-        if (evP === false) return false;
-        var d2 = new ActionDescriptor();
-        var kIn = sid("inPlace");
-        if (kIn !== false) d2.putBoolean(kIn, true);
-        executeAction(evP, d2, DialogModes.NO);
-        try { DOC.selection.deselect(); } catch (eD) {}
-        return true;
-    } catch (e2) { return false; }
-}
 
 function readHist() {
     try {
@@ -359,7 +308,7 @@ function readHist() {
 
 function checkDiffAfterBake() {
     if (!R.diffMade || !R.diffBase) return;
-    var now = readHist();
+    var now = measureStepCompare(R.compareLayer, readHist);
     if (!now) return;
     if (now.nonZero === 0) plog("✔ 差值对比：画面纯黑 → 烘焙没改任何像素");
     else if (now.maxIdx <= R.diffBase.maxIdx + 3) {
@@ -549,7 +498,8 @@ function walk(container, fn) {
     } catch (e) {}
 }
 
-function byId(id) {
+function byId(id) { return lookupStepLayer(DOC, id, findLayerByWalk); }
+function findLayerByWalk(id) {
     var found = null;
     if (id < 0) return null;
     walk(DOC, function (L) { if (found === null && getId(L) === id) found = L; });
@@ -747,18 +697,6 @@ main();
 /* 运行前：把所有"脚本生成的对比层"（以 __对比 开头）的眼睛关掉 */
 /* 盖印前先选中"最上面那个可见图层" —— 活动图层被隐藏时，PS 的"合并可见图层"会拒绝执行，
    导致盖印失败或拿到空/黑结果（这就是对比层全黑的原因）。 */
-function selectTopVisible() {
-    try {
-        var ls = DOC.layers;
-        for (var i = 0; i < ls.length; i++) {
-            var v = true;
-            try { v = (ls[i].visible !== false); } catch (eV) {}
-            if (v) { selectLayer(ls[i]); return true; }
-        }
-        if (ls.length) selectLayer(ls[0]);
-    } catch (e) {}
-    return false;
-}
 
 function hideCompareLayers() {
     var n = 0;
