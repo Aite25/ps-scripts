@@ -477,15 +477,53 @@ function containerChainOf(path) {
 /* ★ 找 ps 06 生成的"文件夹蒙版黑白图"图层名。
  * ps 06 的约定（见 ps 06 注释）：图层名 = 文件夹名 + " mask"，重名会加 " 2"、" 3"…
  * 所以这里按 "文件夹名 mask" 精确匹配，以及 "文件夹名 mask N" 前缀匹配。 */
-function findMaskLayerNames(folderName) {
+/* ★★ 收集"某个文件夹的蒙版黑白图" ★★
+ * ---------------------------------------------------------------------------
+ * 2026-12-02 事故：原来这里 walk(DOC, ...) 遍历【整个文档】，
+ *   把这些名字全收进来：组 2 mask / 组 2 mask 2 / 组 2 mask 3 / 组 2 mask 4 / 组 2 mask 5。
+ *   而它们其实分散在不同位置（有的在别的文件夹里）。
+ *   于是 JSON 里 5 个「组 2」的 op 拿到了【完全相同的候选列表】，
+ *   AE 侧只能反复配对同一张 -> 有几个「组 2」永远配不到遮罩。
+ *
+ * 现在：只在【同一个父容器】里找【直接子层】，也就是"文件夹旁边那几张" ——
+ *   这才是 ps 06 实际放置的位置（紧贴文件夹正上方）。
+ *   同一个容器里如果有多张（多个同名文件夹各一张），按从下往上的顺序全列出来，
+ *   AE 侧再用"文件夹正上方那一层"来精确配对。
+ * 兜底：兄弟层里一张都没找到时，才退回老的"全文档扫"（兼容极端结构）。
+ * --------------------------------------------------------------------------- */
+function findMaskLayerNames(folderName, folderLayer) {
     var out = [];
     var prefix = folderName + " mask";
+    function hit(n) {
+        if (n === prefix) return true;
+        if (n.length > prefix.length && n.substring(0, prefix.length + 1) === prefix + " ") return true;
+        return false;
+    }
+    /* ① 优先：父容器的直接子层 */
+    try {
+        var parent = null;
+        try { parent = folderLayer ? folderLayer.parent : null; } catch (eP) { parent = null; }
+        if (parent) {
+            var arr = null;
+            try { arr = parent.layers; } catch (eA) { arr = null; }
+            if (arr) {
+                for (var i = 0; i < arr.length; i++) {
+                    var L = arr[i];
+                    if (isGroup(L)) continue;
+                    var n = safeName(L);
+                    if (hit(n)) out.push(n);
+                }
+            }
+        }
+    } catch (eSib) {}
+    if (out.length > 0) return out;
+
+    /* ② 兜底：全文档扫（老逻辑，只在兄弟层里找不到时用） */
     try {
         walk(DOC, function (L) {
-            if (isGroup(L)) return;                 /* 黑白图是普通图层，不是文件夹 */
+            if (isGroup(L)) return;
             var n = safeName(L);
-            if (n === prefix) { out.push(n); return; }
-            if (n.length > prefix.length && n.substring(0, prefix.length + 1) === prefix + " ") out.push(n);
+            if (hit(n)) out.push(n);
         });
     } catch (e) {}
     return out;
@@ -1204,7 +1242,7 @@ function doWorkInner() {
             /* ★ 容器链：AE 用它从主合成一层层走进【包含这个文件夹的合成】 */
             containerChain: containerChainOf(f.path),
             /* ★ ps 06 生成的蒙版黑白图图层名（AE 用它当【亮度遮罩】的源） */
-            maskLayerNames: findMaskLayerNames(f.name),
+            maskLayerNames: findMaskLayerNames(f.name, f),
             mask: { user: f.hasUserMask, vector: f.hasVectorMask },
             visible: f.visible
         };
