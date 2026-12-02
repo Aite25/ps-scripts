@@ -786,6 +786,37 @@ function forceHideDiffLayers() {
     return hidden;
 }
 
+/* ★ 收尾：把基线里【关着】的图层重新关掉。
+ * ---------------------------------------------------------------------------
+ * 为什么需要（2026-12-02 两例实测）：
+ *   · 「__对比 05-合并蒙版前(差值)」 显示 关 -> 开
+ *   · 「组 2 mask 2」                显示 关 -> 开   （ps 06 建的遮罩黑白图）
+ *   ps 07 里没有任何 visible = true 的赋值，是 PS 在【写 grouped / 图层大重排】
+ *   之后自己把隐藏层点亮的。这些层本来就该关着（关着才不会影响画面），
+ *   所以收尾统一按基线还原一次，比逐个特判靠谱。
+ *
+ * 只处理"基线里是关的"——基线里开着的层一概不动，不会改变用户想要的样子。
+ * --------------------------------------------------------------------------- */
+function restoreHiddenLayers(base) {
+    var fixed = 0;
+    if (!base) return 0;
+    try {
+        safeWalkAll(DOC, function (L) {
+            var id = "";
+            try { id = "" + getId(L); } catch (e0) { return; }
+            if (id === "" || id === "-1") return;
+            var b = base[id];
+            if (!b) return;
+            if (b.vis !== false) return;              /* 基线里是开的，不动 */
+            var now = true;
+            try { now = (L.visible !== false); } catch (e1) { return; }
+            if (!now) return;                         /* 已经关着，不用管 */
+            try { L.visible = false; fixed++; } catch (e2) {}
+        });
+    } catch (eAll) {}
+    return fixed;
+}
+
 /* 返回被改动的原有图层列表（新增的 __AE_ 副本不算） */
 function safeVerify(base) {
     var bad = [];
@@ -1635,7 +1666,12 @@ try {
             R.elapsed = Math.round((nowMs() - tStart) / 100) / 10;
             pbClose();
 
-            /* ★ 收尾：先把对比层全部关灯（PS 可能顺手点亮过），再校验原有图层 */
+            /* ★ 收尾：先按基线把"该关的"全部关回去（PS 会自己点亮隐藏层），再校验 */
+            var __restored = 0;
+            try { __restored = restoreHiddenLayers(baseSnap); } catch (eVr) {}
+            if (__restored > 0) plog("收尾：把 " + __restored + " 个原本关着的图层重新关灯（PS 自己点亮的）");
+
+            /* ★ 再把对比层全部关灯（它们本来就该永远关着） */
             var __diffHidden = 0;
             try { __diffHidden = forceHideDiffLayers(); } catch (eVd) {}
             if (__diffHidden > 0) plog("收尾：把 " + __diffHidden + " 个「__对比」差值层重新关灯（它们本来就该关着）");
