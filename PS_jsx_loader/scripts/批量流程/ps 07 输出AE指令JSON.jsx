@@ -764,6 +764,28 @@ function safeSnap() {
     });
     return m;
 }
+/* ★ 收尾：把所有 __对比* 层强制关灯。
+ * 为什么要专门做（2026-12-02 实测）：
+ *   ps 07 自己从不写 visible = true，但 PS 在"取消/恢复剪贴(grouped)"
+ *   和图层大重排之后，偶发把相邻的隐藏层点亮。
+ *   被点亮的是 ps 05 建的差值层，会让 PS 里画面看着完全不对。
+ *   这些层本来就该【永远关着】，所以收尾统一关一遍最省事。 */
+function forceHideDiffLayers() {
+    var hidden = 0;
+    try {
+        safeWalkAll(DOC, function (L) {
+            var nm = "";
+            try { nm = safeName(L); } catch (e1) { return; }
+            if (nm.length < 4 || nm.substring(0, 4) !== "__对比") return;
+            var was = true;
+            try { was = (L.visible !== false); } catch (e2) {}
+            if (!was) return;
+            try { L.visible = false; hidden++; } catch (e3) {}
+        });
+    } catch (eAll) {}
+    return hidden;
+}
+
 /* 返回被改动的原有图层列表（新增的 __AE_ 副本不算） */
 function safeVerify(base) {
     var bad = [];
@@ -773,6 +795,10 @@ function safeVerify(base) {
         if (id === "-1") return;
         var b = base[id];
         if (!b) return;
+        /* ★ __对比* 是各步骤自己建的差值层，本来就该永远关着；
+           它们的开关由 forceHideDiffLayers() 统一管，不参与这里的是非判断
+           —— 否则 PS 自己点亮一下就会误报成"原有图层被改动"（2026-12-02 踩到）。 */
+        if (b.name && b.name.length >= 4 && b.name.substring(0, 4) === "__对比") return;
         var clip = false, vis = true;
         try { clip = (L.grouped === true); } catch (e1) {}
         try { vis = (L.visible !== false); } catch (e2) {}
@@ -1605,13 +1631,21 @@ try {
             R.elapsed = Math.round((nowMs() - tStart) / 100) / 10;
             pbClose();
 
+            /* ★ 收尾：先把对比层全部关灯（PS 可能顺手点亮过），再校验原有图层 */
+            var __diffHidden = 0;
+            try { __diffHidden = forceHideDiffLayers(); } catch (eVd) {}
+            if (__diffHidden > 0) plog("收尾：把 " + __diffHidden + " 个「__对比」差值层重新关灯（它们本来就该关着）");
+
             /* ★ 收尾校验：有没有原有图层被误改 */
             var brokeList = [];
             try { brokeList = safeVerify(baseSnap); } catch (eV0) {}
             if (brokeList.length > 0) {
-                R.failed.push("★ 有 " + brokeList.length + " 个【原有图层】的剪贴/显示被改动了：");
-                for (var bi = 0; bi < brokeList.length; bi++) R.failed.push("    · " + brokeList[bi]);
-                R.failed.push("    → 按 Ctrl+Z 一次即可全部撤回（整批是一个历史步骤）");
+                /* ★ 合成【一个】条目：以前把标题 / 每条明细 / 提示分别 push，
+                   于是 R.failed.length = 3，汇总里报"失败 3 个"（其实只有一处问题）。 */
+                var __one = "★ 有 " + brokeList.length + " 个【原有图层】的剪贴/显示被改动了：";
+                for (var bi = 0; bi < brokeList.length; bi++) __one += "\n    · " + brokeList[bi];
+                __one += "\n    → 按 Ctrl+Z 一次即可全部撤回（整批是一个历史步骤）";
+                R.failed.push(__one);
             }
 
             /* ---- 组装 JSON ---- */
