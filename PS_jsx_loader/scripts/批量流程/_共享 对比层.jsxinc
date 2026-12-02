@@ -1,4 +1,35 @@
-﻿// PS02–PS07 共用。调用方的立即执行函数提供私有作用域。
+// PS02–PS07 共用。调用方的立即执行函数提供私有作用域。
+/* ★ 找文档里的画板容器（artboardEnabled=true 的那个 LayerSet）
+ * ---------------------------------------------------------------------------
+ * 为什么需要它（2026-12-02 实测）：
+ *   原来的判断是 "if (doc.layers.length === 1 && 第一个是组) 才认为它是画板"。
+ *   但 ps 02~07 每一步都会建一个 __对比 差值层放在顶层，
+ *   于是第二步开始 doc.layers.length 就 > 1，判断失效 ->
+ *   对比层被建到【画板之外】，一跑批处理就冒出好几个画板外图层。
+ * 做法：扫顶层所有 LayerSet，取第一个 artboardEnabled=true 的。
+ *       artboardEnabled 只能从 ActionDescriptor 读，HOM 里没有这个属性。
+ * --------------------------------------------------------------------------- */
+function findArtboardContainer(doc) {
+    var key;
+    try { key = stringIDToTypeID("artboardEnabled"); } catch (e0) { return null; }
+    var arr = null;
+    try { arr = doc.layers; } catch (e1) { return null; }
+    if (!arr) return null;
+    for (var i = 0; i < arr.length; i++) {
+        var L = arr[i];
+        var isSet = false;
+        try { isSet = (L.typename === "LayerSet"); } catch (e2) { isSet = false; }
+        if (!isSet) continue;
+        try {
+            var ref = new ActionReference();
+            ref.putIdentifier(stringIDToTypeID("layer"), L.id);
+            var desc = executeActionGet(ref);
+            if (desc.hasKey(key) && desc.getBoolean(key)) return L;
+        } catch (e3) {}
+    }
+    return null;
+}
+
 function createStepCompare(doc, name) {
     var oldSelection = doc.activeLayer.id;
     var history = doc.activeHistoryState;
@@ -14,13 +45,14 @@ function createStepCompare(doc, name) {
     try {
         clean(doc);
         var container = doc;
-        var first = doc.layers[0];
-        if (doc.layers.length === 1 && first.typename === "LayerSet") {
-            var ref = new ActionReference();
-            var key = stringIDToTypeID("artboardEnabled");
-            ref.putIdentifier(stringIDToTypeID("layer"), first.id);
-            var desc = executeActionGet(ref);
-            if (desc.hasKey(key) && desc.getBoolean(key)) container = first;
+        /* ★ 找画板：不再要求"顶层只有一个组"（见 findArtboardContainer 的说明）。 */
+        var board = null;
+        try { board = findArtboardContainer(doc); } catch (eB) { board = null; }
+        if (board) {
+            var boardN = 0;
+            try { boardN = board.layers.length; } catch (eBN) { boardN = 0; }
+            /* 空画板没有 layers[0] 可当锚点，这时退回文档顶层（下面的 move 会失败得明明白白） */
+            if (boardN > 0) container = board;
         }
         var merged = doc.duplicate("临时合成对比", true);
         var made;
