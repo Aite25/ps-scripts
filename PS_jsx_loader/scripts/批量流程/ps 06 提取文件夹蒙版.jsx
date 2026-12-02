@@ -429,9 +429,21 @@ function alreadyHasMaskLayer(folderId, folderName) {
     if (!list) return false;
     // PS 里 layers[0] 是最上层：index 比文件夹小的都在它上方
     var want = folderName + OPTIONS.suffix;
+    /* ★★ 必须按【前缀】判断，不能要求完全相等 ★★
+     * 踩过的坑（2026-12-02）：本脚本遇到同名层时会把自己改名成
+     *   「组 2 mask 2」「组 2 mask 3」…（见 nameInUse / uniqueLayerName）。
+     * 而这里原来只认完全相等的「组 2 mask」，于是第二次跑时：
+     *   正上方那张叫「组 2 mask 2」≠「组 2 mask」-> 判定"没有" -> 再造一张。
+     * 结果同一个文件夹的遮罩越攒越多（实测出现到 mask 5）。
+     * 现在：等于 want，或以 want + 空格 开头，都算"已经有了"。 */
+    function __isMyMask(nm) {
+        if (nm === want) return true;
+        if (nm.length > want.length && nm.substring(0, want.length + 1) === want + " ") return true;
+        return false;
+    }
     for (var i = 0; i < list.length; i++) {
         if (getId(list[i]) === folderId) return false;     // 到这里说明上方还没有
-        if (safeName(list[i]) === want) return true;
+        if (__isMyMask(safeName(list[i]))) return true;
     }
     return false;
 }
@@ -925,6 +937,11 @@ function findByName(container, nm) {
     return found;
 }
 
+/* 活动图层是不是指定的那个 id */
+function activeLayerIdIs(id) {
+    try { return (DOC.activeLayer && DOC.activeLayer.id === id); } catch (e) { return false; }
+}
+
 function selectById(id) {
     try {
         var d = new ActionDescriptor();
@@ -933,13 +950,27 @@ function selectById(id) {
         d.putReference(cid("null"), r);
         d.putBoolean(cid("MkVs"), false);
         executeAction(cid("slct"), d, DialogModes.NO);
-        return true;
+        if (activeLayerIdIs(id)) return true;
+        /* ★ 回读：executeAction 不报错 ≠ 真的选中了。
+           踩过的坑（2026-12-02）：名义上成功了，实际活动图层是别的层，
+           于是后面 artLayers.add() 把新层建到了错误容器里，
+           最后出现"文档顶层一张配不上任何文件夹的孤儿遮罩"。 */
+        var L0 = byId(id);
+        if (L0) { try { DOC.activeLayer = L0; } catch (eA) {} }
+        if (!activeLayerIdIs(id)) {
+            try {
+                var __cur = "?";
+                try { __cur = DOC.activeLayer ? ("" + DOC.activeLayer.name + " id=" + DOC.activeLayer.id) : "(无)"; } catch (eC1) {}
+                plog("  ⚠ 选不中目标图层 id=" + id + "（当前活动层：" + __cur + "）→ 跳过，避免把遮罩建到错误容器");
+            } catch (eC2) {}
+        }
+        return activeLayerIdIs(id);
     } catch (e) {
         try {
             var L = byId(id);
-            if (L) { DOC.activeLayer = L; return true; }
+            if (L) { DOC.activeLayer = L; }
         } catch (e2) {}
-        return false;
+        return activeLayerIdIs(id);
     }
 }
 
