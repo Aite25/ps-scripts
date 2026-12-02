@@ -817,6 +817,69 @@ function restoreHiddenLayers(base) {
     return fixed;
 }
 
+/* ★★ 图层【叠放顺序】快照与比对（只报告，不动手）★★
+ * ---------------------------------------------------------------------------
+ * 为什么加（2026-12-02 用户反馈）：
+ *   ps 07 跑完，某张遮罩黑白图「组 2 mask 2」出现在了对比层【上面】。
+ *   而原来的 safeVerify 只比对【剪贴 / 显示】，图层被挪位置是【完全查不出来】的。
+ *
+ * 做法：
+ *   · 快照：把每个父容器下"图层 id 的顺序"记下来（key = 父组的 id 路径）
+ *   · 比对：只看【原有图层】的相对顺序（新插入的 __AE_* 不算，否则全是误报），
+ *           序列表按 id 在基线里的位置做过滤后比较
+ *   · 结果只写进日志笔记（R.notes），不算失败 —— 因为无法确定是不是 PS 自己挪的，
+ *     而且位置和 AE 结果无关（AE 端按 JSON 里的 index/链定位，不按 PS 的叠放顺序）
+ * --------------------------------------------------------------------------- */
+function snapOrder(container) {
+    var m = {};
+    function walk(c, key) {
+        var arr = null;
+        try { arr = c.layers; } catch (e0) { return; }
+        if (!arr) return;
+        var seq = m[key];
+        if (!seq) { seq = []; m[key] = seq; }
+        for (var i = 0; i < arr.length; i++) {
+            var L = null;
+            try { L = arr[i]; } catch (e1) { continue; }
+            var id = "";
+            try { id = "" + getId(L); } catch (e2) { continue; }
+            if (id === "" || id === "-1") continue;
+            seq.push(id);
+            var isSet = false;
+            try { isSet = (L.typename === "LayerSet"); } catch (e3) { isSet = false; }
+            if (isSet) walk(L, key + "/" + id);
+        }
+    }
+    walk(container, "0");
+    return m;
+}
+
+function verifyOrder(baseOrder) {
+    var out = [];
+    if (!baseOrder) return out;
+    var now = snapOrder(DOC);
+    for (var key in baseOrder) {
+        if (!baseOrder.hasOwnProperty(key)) continue;
+        var b = baseOrder[key];
+        var nseq = now[key] || [];
+        /* 只保留"基线里也有"的 id，再比相对顺序 */
+        var keep = {};
+        for (var i1 = 0; i1 < b.length; i1++) keep[b[i1]] = 1;
+        var filtered = [];
+        for (var i2 = 0; i2 < nseq.length; i2++) { if (keep[nseq[i2]]) filtered.push(nseq[i2]); }
+        if (filtered.length !== b.length) {
+            out.push("层级「" + key + "」有 " + b.length + " 个原有图层，现在只找到 " + filtered.length + " 个（可能有层被挪进/挪出这个组）");
+            continue;
+        }
+        var firstDiff = -1;
+        for (var i3 = 0; i3 < b.length; i3++) { if (filtered[i3] !== b[i3]) { firstDiff = i3; break; } }
+        if (firstDiff >= 0) {
+            out.push("层级「" + key + "」原有图层的相对顺序变了（从第 " + (firstDiff + 1) + " 个开始）");
+        }
+    }
+    return out;
+}
+
 /* 返回被改动的原有图层列表（新增的 __AE_ 副本不算） */
 function safeVerify(base) {
     var bad = [];
@@ -1646,6 +1709,10 @@ try {
             if (OPTIONS.makeDiffLayer && (!batchOn() || $.global.PSJSX_DIFF_OK === true)) createStepCompare(DOC, OPTIONS.diffName);
             /* ★ 动手前记结构基线 */
             var baseSnap = safeSnap();
+            var baseOrder = null;
+            try { baseOrder = snapOrder(DOC); } catch (eOrd0) { baseOrder = null; }
+            R.notes.push("结构基线：剪贴/显示 " + (baseSnap ? "已记" : "未记") +
+                         "；叠放顺序 " + (baseOrder ? "已记" : "未记"));
             var tStart = nowMs();
             /* ★★ 整批包进【一个】历史步骤：出问题 Ctrl+Z 一次全撤 */
             var res = null;
@@ -1675,6 +1742,18 @@ try {
             var __diffHidden = 0;
             try { __diffHidden = forceHideDiffLayers(); } catch (eVd) {}
             if (__diffHidden > 0) plog("收尾：把 " + __diffHidden + " 个「__对比」差值层重新关灯（它们本来就该关着）");
+
+            /* ★ 收尾：核对叠放顺序（只报告，不动手） */
+            try {
+                var __orderDiff = verifyOrder(baseOrder);
+                if (__orderDiff && __orderDiff.length > 0) {
+                    R.notes.push("★ 叠放顺序有变化（不影响 AE 结果，AE 按 JSON 定位）：");
+                    for (var __od = 0; __od < __orderDiff.length; __od++) R.notes.push("    · " + __orderDiff[__od]);
+                    plog("★ 叠放顺序有变化：" + __orderDiff.length + " 处（详见汇总的笔记）");
+                } else if (baseOrder) {
+                    plog("叠放顺序核对：原有图层的相对顺序没有变化 ✔");
+                }
+            } catch (eOrd1) { plog("（叠放顺序核对出错：" + cleanMsg("" + eOrd1) + "）"); }
 
             /* ★ 收尾校验：有没有原有图层被误改 */
             var brokeList = [];
