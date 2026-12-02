@@ -1056,9 +1056,13 @@ function doWorkInner() {
         for (var ci0 = rootArr0.length - 1; ci0 >= 0; ci0--) {
             var L0 = rootArr0[ci0];
             var n0 = safeName(L0);
-            if (!isGroup(L0)) continue;
+            /* ★ __AE_JSON 是本脚本写的路径文字层。它可能是【artLayer 而不是组】，
+               所以不能只按组筛 —— 以前只扫组，导致"没有镜像根"的 PSD 每跑一次
+               就在文档顶层多一个 __AE_JSON 文字层（累积冗余，2026-12-02 发现）。 */
+            var isJsonTag = (n0 === "__AE_JSON" || (n0.length >= 9 && n0.substring(0, 9) === "__AE_JSON"));
+            if (!isGroup(L0) && !isJsonTag) continue;
             var isProbe = (n0.length >= 8 && n0.substring(0, 8) === "__probe_");
-            var isMine = (n0 === MIRROR_NAME || n0 === "__AE_jsonCopies");
+            var isMine = (n0 === MIRROR_NAME || n0 === "__AE_jsonCopies" || isJsonTag);
             if (!isProbe && !isMine) continue;
             var cnt0 = -1;
             try { cnt0 = L0.layers.length; } catch (eC0) { cnt0 = -1; }
