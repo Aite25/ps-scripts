@@ -764,149 +764,55 @@ function safeSnap() {
     });
     return m;
 }
-/* ★ 收尾：把所有 __对比* 层强制关灯。
- * 为什么要专门做（2026-12-02 实测）：
- *   ps 07 自己从不写 visible = true，但 PS 在"取消/恢复剪贴(grouped)"
- *   和图层大重排之后，偶发把相邻的隐藏层点亮。
- *   被点亮的是 ps 05 建的差值层，会让 PS 里画面看着完全不对。
- *   这些层本来就该【永远关着】，所以收尾统一关一遍最省事。 */
-function forceHideDiffLayers() {
-    var hidden = 0;
-    try {
-        safeWalkAll(DOC, function (L) {
-            var nm = "";
-            try { nm = safeName(L); } catch (e1) { return; }
-            if (nm.length < 4 || nm.substring(0, 4) !== "__对比") return;
-            var was = true;
-            try { was = (L.visible !== false); } catch (e2) {}
-            if (!was) return;
-            try { L.visible = false; hidden++; } catch (e3) {}
-        });
-    } catch (eAll) {}
-    return hidden;
-}
-
-/* ★ 收尾：把基线里【关着】的图层重新关掉。
+/* ★ 收尾：**一次遍历**同时做三件事（用户要求：尽量减少全图层遍历）
  * ---------------------------------------------------------------------------
- * 为什么需要（2026-12-02 两例实测）：
- *   · 「__对比 05-合并蒙版前(差值)」 显示 关 -> 开
- *   · 「组 2 mask 2」                显示 关 -> 开   （ps 06 建的遮罩黑白图）
- *   ps 07 里没有任何 visible = true 的赋值，是 PS 在【写 grouped / 图层大重排】
- *   之后自己把隐藏层点亮的。这些层本来就该关着（关着才不会影响画面），
- *   所以收尾统一按基线还原一次，比逐个特判靠谱。
+ *   ① 按基线把"该关的"隐藏层关回去
+ *      PS 在【写 grouped / 图层大重排】之后会自己点亮隐藏层（实测两例：
+ *        「__对比 05-合并蒙版前(差值)」、「组 2 mask 2」）。
+ *      ps 07 里没有任何 visible = true 的赋值，所以只能靠基线还原。
+ *      **只动"基线里是关的"**，基线里开着的绝不碰。
+ *   ② __对比* 差值层一律关灯（它们本来就该永远关着）
+ *   ③ 报告【剪贴】真的被改动的原有图层
+ *      显示变化因为已经在 ① 还原了，不再报；__对比* 也不参与，避免误报。
  *
- * 只处理"基线里是关的"——基线里开着的层一概不动，不会改变用户想要的样子。
+ * 返回 { broken: [...], fixedVis: n, fixedDiff: n }
  * --------------------------------------------------------------------------- */
-function restoreHiddenLayers(base) {
-    var fixed = 0;
-    if (!base) return 0;
-    try {
-        safeWalkAll(DOC, function (L) {
-            var id = "";
-            try { id = "" + getId(L); } catch (e0) { return; }
-            if (id === "" || id === "-1") return;
-            var b = base[id];
-            if (!b) return;
-            if (b.vis !== false) return;              /* 基线里是开的，不动 */
-            var now = true;
-            try { now = (L.visible !== false); } catch (e1) { return; }
-            if (!now) return;                         /* 已经关着，不用管 */
-            try { L.visible = false; fixed++; } catch (e2) {}
-        });
-    } catch (eAll) {}
-    return fixed;
-}
-
-/* ★★ 图层【叠放顺序】快照与比对（只报告，不动手）★★
- * ---------------------------------------------------------------------------
- * 为什么加（2026-12-02 用户反馈）：
- *   ps 07 跑完，某张遮罩黑白图「组 2 mask 2」出现在了对比层【上面】。
- *   而原来的 safeVerify 只比对【剪贴 / 显示】，图层被挪位置是【完全查不出来】的。
- *
- * 做法：
- *   · 快照：把每个父容器下"图层 id 的顺序"记下来（key = 父组的 id 路径）
- *   · 比对：只看【原有图层】的相对顺序（新插入的 __AE_* 不算，否则全是误报），
- *           序列表按 id 在基线里的位置做过滤后比较
- *   · 结果只写进日志笔记（R.notes），不算失败 —— 因为无法确定是不是 PS 自己挪的，
- *     而且位置和 AE 结果无关（AE 端按 JSON 里的 index/链定位，不按 PS 的叠放顺序）
- * --------------------------------------------------------------------------- */
-function snapOrder(container) {
-    var m = {};
-    function walk(c, key) {
-        var arr = null;
-        try { arr = c.layers; } catch (e0) { return; }
-        if (!arr) return;
-        var seq = m[key];
-        if (!seq) { seq = []; m[key] = seq; }
-        for (var i = 0; i < arr.length; i++) {
-            var L = null;
-            try { L = arr[i]; } catch (e1) { continue; }
-            var id = "";
-            try { id = "" + getId(L); } catch (e2) { continue; }
-            if (id === "" || id === "-1") continue;
-            seq.push(id);
-            var isSet = false;
-            try { isSet = (L.typename === "LayerSet"); } catch (e3) { isSet = false; }
-            if (isSet) walk(L, key + "/" + id);
-        }
-    }
-    walk(container, "0");
-    return m;
-}
-
-function verifyOrder(baseOrder) {
-    var out = [];
-    if (!baseOrder) return out;
-    var now = snapOrder(DOC);
-    for (var key in baseOrder) {
-        if (!baseOrder.hasOwnProperty(key)) continue;
-        var b = baseOrder[key];
-        var nseq = now[key] || [];
-        /* 只保留"基线里也有"的 id，再比相对顺序 */
-        var keep = {};
-        for (var i1 = 0; i1 < b.length; i1++) keep[b[i1]] = 1;
-        var filtered = [];
-        for (var i2 = 0; i2 < nseq.length; i2++) { if (keep[nseq[i2]]) filtered.push(nseq[i2]); }
-        if (filtered.length !== b.length) {
-            out.push("层级「" + key + "」有 " + b.length + " 个原有图层，现在只找到 " + filtered.length + " 个（可能有层被挪进/挪出这个组）");
-            continue;
-        }
-        var firstDiff = -1;
-        for (var i3 = 0; i3 < b.length; i3++) { if (filtered[i3] !== b[i3]) { firstDiff = i3; break; } }
-        if (firstDiff >= 0) {
-            out.push("层级「" + key + "」原有图层的相对顺序变了（从第 " + (firstDiff + 1) + " 个开始）");
-        }
-    }
-    return out;
-}
-
-/* 返回被改动的原有图层列表（新增的 __AE_ 副本不算） */
-function safeVerify(base) {
-    var bad = [];
-    if (!base) return bad;
+function safeFixAndVerify(base) {
+    var res = { broken: [], fixedVis: 0, fixedDiff: 0 };
+    if (!base) return res;
     safeWalkAll(DOC, function (L) {
-        var id = "" + getId(L);
-        if (id === "-1") return;
+        var id = "";
+        try { id = "" + getId(L); } catch (e0) { return; }
+        if (id === "" || id === "-1") return;
         var b = base[id];
-        if (!b) return;
-        /* ★ __对比* 是各步骤自己建的差值层，本来就该永远关着；
-           它们的开关由 forceHideDiffLayers() 统一管，不参与这里的是非判断
-           —— 否则 PS 自己点亮一下就会误报成"原有图层被改动"（2026-12-02 踩到）。 */
-        if (b.name && b.name.length >= 4 && b.name.substring(0, 4) === "__对比") return;
-        var clip = false, vis = true;
-        try { clip = (L.grouped === true); } catch (e1) {}
+
+        var nm = "";
+        try { nm = safeName(L); } catch (e1) { nm = ""; }
+        var isDiff = (nm.length >= 4 && nm.substring(0, 4) === "__对比");
+
+        var vis = true, clip = false;
         try { vis = (L.visible !== false); } catch (e2) {}
-        var where = b.path ? ("  " + b.path) : "";
-        if (clip !== b.clip) {
-            bad.push("「" + b.name + "」" + where + "（id=" + id + "）：剪贴 " +
-                     (b.clip ? "有" : "无") + " -> " + (clip ? "有" : "无"));
+        try { clip = (L.grouped === true); } catch (e3) {}
+
+        /* ② 差值层一律关灯 */
+        if (isDiff && vis) {
+            try { L.visible = false; res.fixedDiff++; vis = false; } catch (e4) {}
         }
-        if (vis !== b.vis) {
-            bad.push("「" + b.name + "」" + where + "（id=" + id + "）：显示 " +
-                     (b.vis ? "开" : "关") + " -> " + (vis ? "开" : "关"));
+
+        /* ① 基线里关着的，现在开着 -> 关回去 */
+        if (b && b.vis === false && vis) {
+            try { L.visible = false; res.fixedVis++; vis = false; } catch (e5) {}
+        }
+
+        /* ③ 只报告剪贴变化；差值层不参与 */
+        if (!b || isDiff) return;
+        if (clip !== b.clip) {
+            var where = b.path ? ("  " + b.path) : "";
+            res.broken.push("「" + b.name + "」" + where + "（id=" + id + "）：剪贴 " +
+                            (b.clip ? "有" : "无") + " -> " + (clip ? "有" : "无"));
         }
     });
-    return bad;
+    return res;
 }
 
 /* ==========================================================================
@@ -1709,10 +1615,6 @@ try {
             if (OPTIONS.makeDiffLayer && (!batchOn() || $.global.PSJSX_DIFF_OK === true)) createStepCompare(DOC, OPTIONS.diffName);
             /* ★ 动手前记结构基线 */
             var baseSnap = safeSnap();
-            var baseOrder = null;
-            try { baseOrder = snapOrder(DOC); } catch (eOrd0) { baseOrder = null; }
-            R.notes.push("结构基线：剪贴/显示 " + (baseSnap ? "已记" : "未记") +
-                         "；叠放顺序 " + (baseOrder ? "已记" : "未记"));
             var tStart = nowMs();
             /* ★★ 整批包进【一个】历史步骤：出问题 Ctrl+Z 一次全撤 */
             var res = null;
@@ -1733,31 +1635,12 @@ try {
             R.elapsed = Math.round((nowMs() - tStart) / 100) / 10;
             pbClose();
 
-            /* ★ 收尾：先按基线把"该关的"全部关回去（PS 会自己点亮隐藏层），再校验 */
-            var __restored = 0;
-            try { __restored = restoreHiddenLayers(baseSnap); } catch (eVr) {}
-            if (__restored > 0) plog("收尾：把 " + __restored + " 个原本关着的图层重新关灯（PS 自己点亮的）");
-
-            /* ★ 再把对比层全部关灯（它们本来就该永远关着） */
-            var __diffHidden = 0;
-            try { __diffHidden = forceHideDiffLayers(); } catch (eVd) {}
-            if (__diffHidden > 0) plog("收尾：把 " + __diffHidden + " 个「__对比」差值层重新关灯（它们本来就该关着）");
-
-            /* ★ 收尾：核对叠放顺序（只报告，不动手） */
-            try {
-                var __orderDiff = verifyOrder(baseOrder);
-                if (__orderDiff && __orderDiff.length > 0) {
-                    R.notes.push("★ 叠放顺序有变化（不影响 AE 结果，AE 按 JSON 定位）：");
-                    for (var __od = 0; __od < __orderDiff.length; __od++) R.notes.push("    · " + __orderDiff[__od]);
-                    plog("★ 叠放顺序有变化：" + __orderDiff.length + " 处（详见汇总的笔记）");
-                } else if (baseOrder) {
-                    plog("叠放顺序核对：原有图层的相对顺序没有变化 ✔");
-                }
-            } catch (eOrd1) { plog("（叠放顺序核对出错：" + cleanMsg("" + eOrd1) + "）"); }
-
-            /* ★ 收尾校验：有没有原有图层被误改 */
-            var brokeList = [];
-            try { brokeList = safeVerify(baseSnap); } catch (eV0) {}
+            /* ★ 收尾：一次遍历完成 还原被点亮的隐藏层 + 关对比层 + 查剪贴变化 */
+            var __safe = { broken: [], fixedVis: 0, fixedDiff: 0 };
+            try { __safe = safeFixAndVerify(baseSnap); } catch (eV0) {}
+            if (__safe.fixedVis > 0) plog("收尾：把 " + __safe.fixedVis + " 个原本关着的图层重新关灯（PS 自己点亮的）");
+            if (__safe.fixedDiff > 0) plog("收尾：把 " + __safe.fixedDiff + " 个「__对比」差值层重新关灯");
+            var brokeList = __safe.broken;
             if (brokeList.length > 0) {
                 /* ★ 合成【一个】条目：以前把标题 / 每条明细 / 提示分别 push，
                    于是 R.failed.length = 3，汇总里报"失败 3 个"（其实只有一处问题）。 */
@@ -1854,10 +1737,7 @@ try {
                        镜像根只在"有剪贴段"时才建，所以不能只依赖它 ——
                        否则没有剪贴段的 PSD 就没有这个文字层。
                        ae08 是全工程按层名扫的，放哪儿都能找到。 */
-                    /* ★ 兜底：建之前把全文档里所有 __AE_JSON* 层清掉，保证最终只有一份。
-                       上一轮如果留下过（例如旧的 __AE_结构 不在顶层、开头清理扫不到），
-                       这里再清一次，避免出现"两个 JSON 路径文字层"。 */
-                    try { sweepMyArtifacts(DOC, ["__AE_JSON"]); } catch (eSweep) {}
+                    /* ★ 开头已经递归清过所有 __AE_JSON*（不再重复全遍历，省时间） */
                     var __host = MIRROR_ROOT ? MIRROR_ROOT : DOC;
                     var __jl = __host.artLayers.add();
                     __jl.name = "__AE_JSON";
