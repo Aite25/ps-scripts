@@ -49,11 +49,11 @@ var OPTIONS = {
     // ★ 备份：跑到第 backupAfterStep 号之后，另存一份 psb 备份（0 = 关）
     //   默认 6：06 只是「加图层/烤像素」，之后的 07/08 要动文件夹结构，所以在这里留副本。
     //   备份文件名里的标记自动从"那一号脚本的名字"推出来（和 ps 00 的命名保持一致）。
-    backupAfterStep: 6,
+    backupAfterStep: 0,
 
     // ★ 执行到第几号为止：99 = 列表里全部跑完；6 = 只跑 01~06（07 还没修好，测试期用这个）
     //   改回 99（或设一个大于列表最大号的值）就能恢复"全跑"。
-    stopAtStep: 6,
+    stopAtStep: 99,
 
     // 跑完是否自动保存（false = 弹窗问你一次；true = 直接存回原文件）
     autoSave: false,
@@ -127,12 +127,126 @@ function countCompareLayers() {
 }
 
 /* ------------------------------ 主流程 ------------------------------ */
+var RUN_PREF_KEYS = ["stopAtStep", "backupAfterStep", "autoSave", "askFinish",
+                     "singleUndoStep", "skipRestOnStepError", "keepDiffLayer"];
+
+function runPrefsFile() {
+    return File(Folder.userData.fsName + "/ps_00_single_运行设置.txt");
+}
+
+function loadRunPrefs() {
+    try {
+        var file = runPrefsFile();
+        if (!file.exists || !file.open("r")) return;
+        try {
+            while (!file.eof) {
+                var pair = file.readln().split("=");
+                var key = pair[0], value = pair[1];
+                for (var i = 0; i < RUN_PREF_KEYS.length; i++) {
+                    if (key !== RUN_PREF_KEYS[i]) continue;
+                    if (typeof OPTIONS[key] === "boolean") {
+                        if (value === "true" || value === "false") OPTIONS[key] = value === "true";
+                    } else if (/^\d{1,2}$/.test(value) && (key !== "stopAtStep" || Number(value) > 0)) {
+                        OPTIONS[key] = Number(value);
+                    }
+                }
+            }
+        } finally { file.close(); }
+    } catch (ignored) {}
+}
+
+function saveRunPrefs() {
+    var file = runPrefsFile();
+    if (!file.open("w")) throw Error(file.error || "无法打开设置文件");
+    try {
+        for (var i = 0; i < RUN_PREF_KEYS.length; i++) {
+            var key = RUN_PREF_KEYS[i];
+            if (!file.writeln(key + "=" + OPTIONS[key])) throw Error(file.error || "无法写入设置");
+        }
+    } finally { file.close(); }
+}
+
+function askRunOptions() {
+    loadRunPrefs();
+    if (typeof Window === "undefined") return true;
+    var w = new Window("dialog", "PS 00_single — 运行设置");
+    w.orientation = "column";
+    w.alignChildren = "fill";
+    w.add("statictext", undefined, "当前文档：" + DOC.name);
+    function numberField(label, value) {
+        var row = w.add("group");
+        row.add("statictext", undefined, label);
+        var field = row.add("edittext", undefined, String(value));
+        field.characters = 4;
+        return field;
+    }
+    var stop = numberField("执行到第几步（7 = 输出 AE JSON，99 = 全部）", OPTIONS.stopAtStep);
+    var backup = numberField("在哪一步开始前备份（0 = 关闭）", OPTIONS.backupAfterStep);
+    var autoSave = w.add("checkbox", undefined, "完成后自动保存回原文件");
+    autoSave.value = OPTIONS.autoSave;
+    var askFinish = w.add("checkbox", undefined, "完成后询问是否保存");
+    askFinish.value = OPTIONS.askFinish;
+    askFinish.enabled = !autoSave.value;
+    autoSave.onClick = function () { askFinish.enabled = !autoSave.value; };
+    var undo = w.add("checkbox", undefined, "整条流程合为一个撤销步骤");
+    undo.value = OPTIONS.singleUndoStep;
+    var stopOnError = w.add("checkbox", undefined, "某一步失败时跳过剩余步骤");
+    stopOnError.value = OPTIONS.skipRestOnStepError;
+    var diff = w.add("checkbox", undefined, "保留每步的差值对比层");
+    diff.value = OPTIONS.keepDiffLayer;
+
+    var buttons = w.add("group");
+    buttons.alignment = "right";
+    var run = buttons.add("button", undefined, "开始运行", { name: "ok" });
+    buttons.add("button", undefined, "取消", { name: "cancel" });
+    function validSteps() {
+        if (!/^\s*\d{1,2}\s*$/.test(stop.text) || Number(stop.text) < 1 ||
+            !/^\s*\d{1,2}\s*$/.test(backup.text)) {
+            return "执行到请输入 1–99，备份请输入 0–99。";
+        }
+        var hasBackupStep = false, willRun = false;
+        for (var i = 0; i < OPTIONS.batchScripts.length; i++) {
+            var number = stepNumberOf(OPTIONS.batchScripts[i]);
+            if (number > 0 && (Number(stop.text) >= 90 || number <= Number(stop.text))) {
+                willRun = true;
+                if (number === Number(backup.text)) hasBackupStep = true;
+            }
+        }
+        if (!willRun || (Number(backup.text) && !hasBackupStep)) {
+            return "请选择有效的截止步数；备份点也必须是本次会执行的步骤。";
+        }
+        return "";
+    }
+    run.onClick = function () {
+        var error = validSteps();
+        if (error) { alert(error); return; }
+        w.close(1);
+    };
+    w.onClose = function () {
+        if (!validSteps()) {
+            OPTIONS.stopAtStep = Number(stop.text);
+            OPTIONS.backupAfterStep = Number(backup.text);
+        }
+        OPTIONS.autoSave = autoSave.value;
+        OPTIONS.askFinish = askFinish.value;
+        OPTIONS.singleUndoStep = undo.value;
+        OPTIONS.skipRestOnStepError = stopOnError.value;
+        OPTIONS.keepDiffLayer = diff.value;
+        try { saveRunPrefs(); }
+        catch (e) { alert("运行设置保存失败：\n" + e); }
+    };
+    try { placeWindowOnHostScreen(w, true); } catch (ignored) {}
+    return w.show() === 1;
+}
+
 function main() {
     if (app.documents.length === 0) { failHard("没有打开的文档。\n\n先打开要处理的 psd/psb，再运行这个脚本。"); return; }
     DOC = app.activeDocument;
 
     SCRIPT_DIR = resolveScriptDir();
     if (!SCRIPT_DIR) { failHard("找不到流水线脚本所在的文件夹（应该和本脚本在同一个目录下）。"); return; }
+
+    if (!askRunOptions()) return;
 
     logOpen();
     clearStopFlag();   // ★ 启动前清掉上次残留的停止信号

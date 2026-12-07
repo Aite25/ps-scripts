@@ -368,6 +368,73 @@
         var ORDER_KEY = 'ps_jsx_loader_order';
         var HOTKEY_KEY = 'ps_jsx_loader_hotkeys';
 
+        var scriptMenu = document.createElement('div');
+        scriptMenu.setAttribute('role', 'menu');
+        scriptMenu.style.cssText = 'display:none;position:fixed;z-index:2147483647;' +
+            'background:#333;border:1px solid #777;box-shadow:0 4px 12px #0008;padding:4px;';
+        document.body.appendChild(scriptMenu);
+
+        function closeScriptMenu() {
+            scriptMenu.style.display = 'none';
+        }
+
+        function showScriptMenu(event, scriptPath) {
+            scriptMenu.innerHTML = '';
+            [
+                { label: '打开当前文件夹', target: path.dirname(scriptPath) },
+                { label: '直接打开 JSX', target: scriptPath }
+            ].forEach(function (item) {
+                var action = document.createElement('button');
+                action.setAttribute('role', 'menuitem');
+                action.textContent = item.label;
+                action.style.cssText = 'display:block;width:100%;text-align:left;padding:6px 10px;white-space:nowrap;';
+                action.addEventListener('click', function () {
+                    closeScriptMenu();
+                    shell.execFile('explorer.exe', [item.target]);
+                });
+                scriptMenu.appendChild(action);
+            });
+            scriptMenu.style.display = 'block';
+            scriptMenu.style.left = Math.max(0, Math.min(event.clientX, window.innerWidth - scriptMenu.offsetWidth)) + 'px';
+            scriptMenu.style.top = Math.max(0, Math.min(event.clientY, window.innerHeight - scriptMenu.offsetHeight)) + 'px';
+            scriptMenu.firstChild.focus();
+        }
+
+        document.addEventListener('mousedown', function (event) {
+            if (!scriptMenu.contains(event.target)) closeScriptMenu();
+        });
+        document.addEventListener('keydown', function (event) {
+            if (event.key === 'Escape') closeScriptMenu();
+        });
+        window.addEventListener('blur', closeScriptMenu);
+
+        function runPhotoshopScript(cs, filePath, callback) {
+            function run(screen) {
+                var script = '(function () { var previous = $.global.PSJSX_RUN_SCREEN;' +
+                    '$.global.PSJSX_RUN_SCREEN = ' + JSON.stringify(screen) + ';' +
+                    'try { return runScript(' + JSON.stringify(filePath) + '); }' +
+                    'finally { $.global.PSJSX_RUN_SCREEN = previous; } })()';
+                cs.evalScript(script, callback);
+            }
+
+            if (process.platform !== 'win32') {
+                run(null);
+                return;
+            }
+            // Screen.FromHandle uses the monitor that contains most of the host window.
+            var command = 'Add-Type -AssemblyName System.Windows.Forms; ' +
+                '$hosts = @(Get-Process -Name Photoshop -ErrorAction SilentlyContinue | ' +
+                'Where-Object { $_.MainWindowHandle -ne 0 }); ' +
+                'if ($hosts.Count -eq 1) { ' +
+                '$area = [System.Windows.Forms.Screen]::FromHandle($hosts[0].MainWindowHandle).WorkingArea; ' +
+                'Write-Output ("{0},{1},{2},{3}" -f $area.Left,$area.Top,$area.Width,$area.Height) }';
+            shell.execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+                { windowsHide: true, timeout: 2500 }, function (error, stdout) {
+                    var rect = !error && /^(-?\d+),(-?\d+),(\d+),(\d+)$/.exec(stdout.trim());
+                    run(rect ? { l: +rect[1], t: +rect[2], w: +rect[3], h: +rect[4] } : null);
+                });
+        }
+
         function getSavedHotkeys() {
             try { return JSON.parse(localStorage.getItem(HOTKEY_KEY)) || {}; } catch(e) { return {}; }
         }
@@ -973,7 +1040,7 @@
                     var targetFile = hotkeys[combo];
                     var fullP = path.join(scriptsDir, targetFile).replace(/\\/g, '/');
                     var cs = new CSInterface();
-                    cs.evalScript('runScript("' + fullP + '")');
+                    runPhotoshopScript(cs, fullP);
                 }
             });
 
@@ -1287,6 +1354,13 @@
                 btn.textContent = file.replace(/\.jsx$/i, '').split('/').pop();
                 var fullPath = path.join(scriptsDir, file).replace(/\\/g, '/');
 
+                row.title = file + '\n右键显示打开选项';
+                row.addEventListener('contextmenu', function (event) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    showScriptMenu(event, path.join(scriptsDir, file));
+                });
+
                 btn.addEventListener('click', function () {
                     /* ★★★ 执行中提示 ★★★
                        为什么能知道"跑完了"：evalScript 的第二个参数是回调，
@@ -1313,7 +1387,7 @@
                     } catch (e1) {}
 
                     try {
-                        __cs.evalScript('runScript("' + fullPath + '")', function (res) {
+                        runPhotoshopScript(__cs, fullPath, function (res) {
                             /* PS 侧抛异常时返回的是 "EvalScript error." */
                             var __bad = ("" + res) === "EvalScript error.";
                             if (__bad) {
