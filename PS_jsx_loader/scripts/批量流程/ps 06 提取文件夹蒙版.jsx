@@ -868,6 +868,44 @@ function keyExists(desc, keyName) {
     return false;
 }
 
+// 建层、移层和取消新层剪贴可能让 Photoshop 重算原有剪贴链。
+function snapshotClipping() {
+    var original = [];
+    function visit(container) {
+        var layers = container.layers;
+        for (var i = layers.length - 1; i >= 0; i--) {
+            var layer = layers[i];
+            var id = getId(layer);
+            if (id >= 0) {
+                try { original.push({ id: id, layer: layer, grouped: layer.grouped === true }); }
+                catch (unsupported) {}
+            }
+            if (isGroup(layer)) visit(layer);
+        }
+    }
+    visit(DOC);
+    return original;
+}
+
+function restoreClipping(original) {
+    var changed = [];
+    for (var i = 0; i < original.length; i++) {
+        var item = original[i];
+        var layer = getId(item.layer) === item.id ? item.layer : byId(item.id);
+        if (layer && (layer.grouped === true) !== item.grouped) {
+            try { layer.grouped = item.grouped; }
+            catch (ignored) {}
+            changed.push(safeName(layer));
+        }
+    }
+    if (changed.length) plog("已检查并还原原有剪贴链：" + changed.join(" / "));
+    for (var j = 0; j < original.length; j++) {
+        var check = original[j], current = check.layer;
+        if (getId(current) !== check.id || (current.grouped === true) !== check.grouped)
+            throw new Error("原有剪贴状态未能恢复，图层 ID " + check.id);
+    }
+}
+
 /* ------------------------------ 可见性校验 ------------------------------ */
 function snapshotEyes() {
     var map = {};
@@ -1374,8 +1412,19 @@ try {
 
             clearStopFlag();   // ★ 启动前清掉上次残留的停止信号
             stepMark("OK");   // ★ 先记成功，出错时会被覆盖成 FAIL
-            if (!batchOn() || $.global.PSJSX_DIFF_OK === true) createStepCompare(DOC, "__对比 06-提取文件夹蒙版前(差值)");
-            SNAP = snapshotEyes();
+            // 建差值层也可能触发 Photoshop 重算剪贴关系，先保存原状态。
+            var beforeExtract = DOC.activeHistoryState;
+            var clipBaseline = snapshotClipping();
+            try {
+                if (!batchOn() || $.global.PSJSX_DIFF_OK === true) {
+                    createStepCompare(DOC, "__对比 06-提取文件夹蒙版前(差值)");
+                    restoreClipping(clipBaseline);
+                }
+                SNAP = snapshotEyes();
+            } catch (eCompare) {
+                DOC.activeHistoryState = beforeExtract;
+                throw eCompare;
+            }
 
             var had = false;
             try {
@@ -1385,7 +1434,13 @@ try {
             } catch (eH) { had = false; }
             if (!had) { try { doExtract(); } catch (eD) { plog("✗ 直接执行也失败：" + cleanMsg("" + eD)); } }
 
-            try { R.eyesFixed = verifyEyes(); } catch (eV) {}
+            try {
+                restoreClipping(clipBaseline);
+                R.eyesFixed = verifyEyes();
+            } catch (eRestore) {
+                DOC.activeHistoryState = beforeExtract;
+                throw eRestore;
+            }
 
             writeSummary();
             finishShort("完成：带蒙版的文件夹 " + R.total + " 个，已提取 " + R.made.length +

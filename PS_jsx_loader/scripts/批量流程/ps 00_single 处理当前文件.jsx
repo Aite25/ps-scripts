@@ -53,6 +53,7 @@ var OPTIONS = {
 
     // ★ 执行到第几号为止：99 = 列表里全部跑完；6 = 只跑 01~06（07 还没修好，测试期用这个）
     //   改回 99（或设一个大于列表最大号的值）就能恢复"全跑"。
+    startAtStep: 1,
     stopAtStep: 99,
 
     // 跑完是否自动保存（false = 弹窗问你一次；true = 直接存回原文件）
@@ -127,7 +128,7 @@ function countCompareLayers() {
 }
 
 /* ------------------------------ 主流程 ------------------------------ */
-var RUN_PREF_KEYS = ["stopAtStep", "backupAfterStep", "autoSave", "askFinish",
+var RUN_PREF_KEYS = ["startAtStep", "stopAtStep", "backupAfterStep", "autoSave", "askFinish",
                      "singleUndoStep", "skipRestOnStepError", "keepDiffLayer"];
 
 function runPrefsFile() {
@@ -146,7 +147,7 @@ function loadRunPrefs() {
                     if (key !== RUN_PREF_KEYS[i]) continue;
                     if (typeof OPTIONS[key] === "boolean") {
                         if (value === "true" || value === "false") OPTIONS[key] = value === "true";
-                    } else if (/^\d{1,2}$/.test(value) && (key !== "stopAtStep" || Number(value) > 0)) {
+                    } else if (/^\d{1,2}$/.test(value) && (key === "backupAfterStep" || Number(value) > 0)) {
                         OPTIONS[key] = Number(value);
                     }
                 }
@@ -166,6 +167,10 @@ function saveRunPrefs() {
     } finally { file.close(); }
 }
 
+function stepInRange(number, start, stop) {
+    return number > 0 && number >= start && (stop >= 90 || number <= stop);
+}
+
 function askRunOptions() {
     loadRunPrefs();
     if (typeof Window === "undefined") return true;
@@ -180,6 +185,7 @@ function askRunOptions() {
         field.characters = 4;
         return field;
     }
+    var start = numberField("从第几步开始（2 = 跳过解锁）", OPTIONS.startAtStep);
     var stop = numberField("执行到第几步（7 = 输出 AE JSON，99 = 全部）", OPTIONS.stopAtStep);
     var backup = numberField("在哪一步开始前备份（0 = 关闭）", OPTIONS.backupAfterStep);
     var autoSave = w.add("checkbox", undefined, "完成后自动保存回原文件");
@@ -200,20 +206,21 @@ function askRunOptions() {
     var run = buttons.add("button", undefined, "开始运行", { name: "ok" });
     buttons.add("button", undefined, "取消", { name: "cancel" });
     function validSteps() {
-        if (!/^\s*\d{1,2}\s*$/.test(stop.text) || Number(stop.text) < 1 ||
+        if (!/^\s*\d{1,2}\s*$/.test(start.text) || Number(start.text) < 1 ||
+            !/^\s*\d{1,2}\s*$/.test(stop.text) || Number(stop.text) < 1 ||
             !/^\s*\d{1,2}\s*$/.test(backup.text)) {
-            return "执行到请输入 1–99，备份请输入 0–99。";
+            return "起始和截止步数请输入 1–99，备份请输入 0–99。";
         }
         var hasBackupStep = false, willRun = false;
         for (var i = 0; i < OPTIONS.batchScripts.length; i++) {
             var number = stepNumberOf(OPTIONS.batchScripts[i]);
-            if (number > 0 && (Number(stop.text) >= 90 || number <= Number(stop.text))) {
+            if (stepInRange(number, Number(start.text), Number(stop.text))) {
                 willRun = true;
                 if (number === Number(backup.text)) hasBackupStep = true;
             }
         }
         if (!willRun || (Number(backup.text) && !hasBackupStep)) {
-            return "请选择有效的截止步数；备份点也必须是本次会执行的步骤。";
+            return "请选择包含至少一个步骤的执行范围；备份点也必须是本次会执行的步骤。";
         }
         return "";
     }
@@ -224,6 +231,7 @@ function askRunOptions() {
     };
     w.onClose = function () {
         if (!validSteps()) {
+            OPTIONS.startAtStep = Number(start.text);
             OPTIONS.stopAtStep = Number(stop.text);
             OPTIONS.backupAfterStep = Number(backup.text);
         }
@@ -315,8 +323,8 @@ function runAllSteps() {
             }
 
             // 执行到第几号为止
-            if (no > 0 && OPTIONS.stopAtStep < 90 && no > OPTIONS.stopAtStep) {
-                plog("· 跳过（执行到第 " + OPTIONS.stopAtStep + " 号为止）：" + name);
+            if (!stepInRange(no, OPTIONS.startAtStep, OPTIONS.stopAtStep)) {
+                plog("· 跳过（执行范围之外）：" + name);
                 R.skippedSteps.push(labelOf(name));
                 continue;
             }
@@ -501,7 +509,7 @@ function describePlan() {
     var parts = [];
     for (var i = 0; i < OPTIONS.batchScripts.length; i++) {
         var no = stepNumberOf(OPTIONS.batchScripts[i]);
-        if (no > 0 && OPTIONS.stopAtStep < 90 && no > OPTIONS.stopAtStep) continue;
+        if (!stepInRange(no, OPTIONS.startAtStep, OPTIONS.stopAtStep)) continue;
         parts.push(labelOf(OPTIONS.batchScripts[i]));
     }
     return "共 " + parts.length + " 步：" + parts.join(" → ") +
@@ -511,6 +519,7 @@ function describePlan() {
 function missingScripts() {
     var out = [];
     for (var i = 0; i < OPTIONS.batchScripts.length; i++) {
+        if (!stepInRange(stepNumberOf(OPTIONS.batchScripts[i]), OPTIONS.startAtStep, OPTIONS.stopAtStep)) continue;
         var f = File(SCRIPT_DIR.fsName + "/" + OPTIONS.batchScripts[i]);
         if (!f.exists) out.push(OPTIONS.batchScripts[i]);
     }

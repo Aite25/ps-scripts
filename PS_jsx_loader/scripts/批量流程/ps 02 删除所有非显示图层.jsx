@@ -174,11 +174,23 @@ function main() {
     savePrefs();
     if (batchOn()) OPTIONS.makeDiffLayer = ($.global.PSJSX_DIFF_OK === true);
 
+    var pixelCheck = DOC.mode === DocumentMode.RGB && DOC.bitsPerChannel !== BitsPerChannelType.THIRTYTWO;
+    var makeCompare = OPTIONS.makeDiffLayer;
+    if (pixelCheck) collectDitheredGradients(DOC, ditherLayers);
+    if (pixelCheck && makeCompare && !canCreatePixelSafeCompare()) {
+        var note = "对比层预检发现合成变化，PS02 未执行删除，隐藏层已保留。";
+        RESULT.diffWhy = note;
+        stepMark("OK|" + note);
+        if (typeof plog === "function") plog("⚠ " + note);
+        if (!batchOn()) alert(note);
+        return;
+    }
+
     pbOpen("删除非显示图层", countAll(DOC));
 
     /* ★ clearOldDiff 会删掉旧的对比层链 —— 原来在 suspendHistory 之外做，
        每删一层就记一条历史（用户看到"很多删除图层"）。先把它包成一条历史。 */
-    try { if (typeof clearOldDiff === "function") {
+    try { if (makeCompare && typeof clearOldDiff === "function") {
         try { $.global.PSJSX_CLEAN = clearOldDiff; } catch (eG0) {}
         DOC.suspendHistory("ps02 清掉旧对比层", "PSJSX_CLEAN()");
     } } catch (eCL) { try { clearOldDiff(); } catch (eCL2) {} }
@@ -186,13 +198,22 @@ function main() {
     SNAP_EYES = snapshotEyes();
     SNAP_CLIP = snapshotClip();
 
-    if (OPTIONS.makeDiffLayer) makeDiff();
+    var beforePixels = pixelCheck ? renderPixels() : null;
+    var beforeCompare = DOC.activeHistoryState;
+    if (makeCompare) {
+        makeDiff();
+        if (beforePixels && renderPixels() !== beforePixels) {
+            DOC.activeHistoryState = beforeCompare;
+            RESULT.diffMade = false;
+            RESULT.diffWhy = "建立对比层会改变合成画面，已撤回";
+            if (renderPixels() !== beforePixels) throw Error("对比层回退后像素校验未通过");
+        }
+        if (RESULT.diffWhy && typeof plog === "function") plog("⚠ " + RESULT.diffWhy);
+    }
 
     /* ★ 整批删除包进【一个】历史步骤，Ctrl+Z 一次全撤。
        结构照 ps 01 那样写清楚（原来是压在一行的，容易出问题）。
        两条路都会在日志里留痕，方便确认到底走的哪条。 */
-    var pixelCheck = DOC.mode === DocumentMode.RGB && DOC.bitsPerChannel !== BitsPerChannelType.THIRTYTWO;
-    var beforePixels = pixelCheck ? renderPixels() : null;
     var beforeDelete = DOC.activeHistoryState;
     var histOK = false;
     /* ★ 诊断：记录历史步数，确认删除到底有没有被包住 */
@@ -263,7 +284,19 @@ function main() {
             if (renderPixels() !== beforePixels) throw Error("删除后像素校验未通过");
         } catch (error) {
             DOC.activeHistoryState = beforeDelete;
-            throw error;
+            if (renderPixels() !== beforePixels) {
+                DOC.activeHistoryState = beforeCompare;
+                RESULT.diffMade = false;
+                if (renderPixels() !== beforePixels) throw error;
+            }
+            RESULT.delLayers = 0;
+            RESULT.delGroups = 0;
+            RESULT.pixelKept = [];
+            var kept = "逐项删除未通过像素校验，已回退并保留隐藏层";
+            if (typeof plog === "function") plog("⚠ " + kept);
+            stepMark("OK|" + kept);
+            showResult(kept);
+            return;
         } finally { checkedPixels = null; }
         stepMark("OK|因删除会改变画面而保留：" + RESULT.pixelKept.join(" / "));
     }
@@ -272,9 +305,76 @@ function main() {
 
 /* 被 suspendHistory 以字符串调用 */
 var checkedPixels;
+function canCreatePixelSafeCompare() {
+    var original = DOC;
+    var trial = null;
+    try {
+        trial = original.duplicate("PS02 对比层预检");
+        DOC = trial;
+        hideCompareLayers();
+        var baseline = renderPixels();
+        createStepCompare(trial, OPTIONS.diffName);
+        return renderPixels() === baseline;
+    } finally {
+        if (trial) trial.close(SaveOptions.DONOTSAVECHANGES);
+        DOC = original;
+        app.activeDocument = original;
+    }
+}
+var ditherLayers = [];
+function collectDitheredGradients(container, result) {
+    for (var i = 0; i < container.layers.length; i++) {
+        var l = container.layers[i];
+        if (!l.visible) continue;
+        if (isGroup(l)) collectDitheredGradients(l, result);
+        else if (l.kind === LayerKind.GRADIENTFILL) {
+            var ref = new ActionReference();
+            var s = stringIDToTypeID;
+            ref.putIdentifier(s("layer"), l.id);
+            var fill = executeActionGet(ref).getList(s("adjustment")).getObjectValue(0);
+            if (fill.hasKey(s("dither")) && fill.getBoolean(s("dither"))) result.push(l);
+        }
+    }
+}
+function disableDither(layer) {
+    var s = stringIDToTypeID;
+    var ref = new ActionReference();
+    ref.putIdentifier(s("layer"), layer.id);
+    var fill = executeActionGet(ref).getList(s("adjustment")).getObjectValue(0);
+    if (!fill.hasKey(s("dither")) || !fill.getBoolean(s("dither"))) return false;
+    var select = new ActionDescriptor();
+    select.putReference(s("null"), ref);
+    select.putBoolean(s("makeVisible"), false);
+    executeAction(s("select"), select, DialogModes.NO);
+    fill.putBoolean(s("dither"), false);
+    var target = new ActionReference();
+    target.putEnumerated(s("contentLayer"), s("ordinal"), s("targetEnum"));
+    var set = new ActionDescriptor();
+    set.putReference(s("null"), target);
+    set.putObject(s("to"), s("gradientLayer"), fill);
+    executeAction(s("set"), set, DialogModes.NO);
+    var updated = executeActionGet(ref).getList(s("adjustment")).getObjectValue(0);
+    if (updated.hasKey(s("dither")) && updated.getBoolean(s("dither"))) throw Error("无法关闭校验副本的渐变仿色");
+    return true;
+}
+
+
 function renderPixels() {
+    if (!ditherLayers.length) return renderMergedPixels(DOC);
+    var copy = DOC.duplicate("PS02 渐变仿色校验");
+    try {
+        var fills = [];
+        collectDitheredGradients(copy, fills);
+        for (var i = 0; i < fills.length; i++) disableDither(fills[i]);
+        return renderMergedPixels(copy);
+    } finally {
+        copy.close(SaveOptions.DONOTSAVECHANGES);
+        app.activeDocument = DOC;
+    }
+}
+function renderMergedPixels(source) {
     var f = File(Folder.temp + "/ps02_" + DOC.id + "_" + (new Date()).getTime() + ".png");
-    var merged = DOC.duplicate("PS02 合成校验", true);
+    var merged = source.duplicate("PS02 合成校验", true);
     try {
         var opt = new PNGSaveOptions();
         opt.compression = 1;
@@ -397,10 +497,17 @@ function chainAbove(layers, baseIndex) {
     return out;
 }
 
+function deleteById(layer) {
+    var ref = new ActionReference();
+    ref.putIdentifier(charIDToTypeID("Lyr "), layer.id);
+    var args = new ActionDescriptor();
+    args.putReference(charIDToTypeID("null"), ref);
+    executeAction(charIDToTypeID("Dlt "), args, DialogModes.NO);
+}
 function removeLayerSafely(L) {
     var nm = safeName(L);
     try {
-        L.remove();
+        deleteById(L);
         RESULT.delLayers++;
         return true;
     } catch (e) {
@@ -413,7 +520,7 @@ function removeLayerSafely(L) {
 function removeGroupSafely(G) {
     var nm = safeName(G);
     try {
-        G.remove();
+        deleteById(G);
         RESULT.delGroups++;
         return true;
     } catch (e1) {
@@ -421,7 +528,7 @@ function removeGroupSafely(G) {
         var n = unlockInside(G);
         RESULT.unlocked += n;
         try {
-            G.remove();
+            deleteById(G);
             RESULT.delGroups++;
             return true;
         } catch (e2) {
@@ -429,11 +536,11 @@ function removeGroupSafely(G) {
             try {
                 var inner = G.layers;
                 for (var i = inner.length - 1; i >= 0; i--) {
-                    try { inner[i].remove(); RESULT.delLayers++; } catch (e3) {
+                    try { deleteById(inner[i]); RESULT.delLayers++; } catch (e3) {
                         RESULT.blocked.push(nm + " / " + safeName(inner[i]));
                     }
                 }
-                G.remove();
+                deleteById(G);
                 RESULT.delGroups++;
                 return true;
             } catch (e4) {
@@ -621,10 +728,11 @@ function askDialog() {
 }
 
 /* ------------------------------ 结果窗口 ------------------------------ */
-function showResult() {
+function showResult(note) {
     if (batchOn()) return;
     if (typeof Window === "undefined") return;
-    var msg = "删除完成";
+    var msg = note || "删除完成";
+    if (ditherLayers.length) msg += "\n像素校验在副本中关闭渐变仿色。原稿保留仿色，重绘时噪点可能变化。";
     msg += "\n· 图层 " + RESULT.delLayers + " 个";
     msg += "\n· 图层组 " + RESULT.delGroups + " 个";
     if (RESULT.chains > 0) msg += "\n· 连带删掉的剪贴链 " + RESULT.chains + " 条（基底不可见，链上的剪贴层一起删）";
