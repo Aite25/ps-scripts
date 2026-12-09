@@ -142,7 +142,7 @@ try {
     if (typeof AEHandoffRun === "function") AEHandoffRun(true);
     else alert("引擎里没有找到 AEHandoffRun() 入口。");
 } catch (eRun) {
-    alert("执行失败：\n" + eRun);
+    alert("执行失败：\n" + String(eRun));
 } finally {
     $.global.AE_HANDOFF_JSON = previousJson;
     $.global.AE_HANDOFF_QUIET = previousQuiet;

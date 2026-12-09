@@ -558,13 +558,11 @@ function nowMs() { return (new Date()).getTime(); }
  * 这里只负责按需加载一次并调用。
  *
  * ★ 分两层（解决"ps 00_single 的进度条被子步骤的进度条盖住"）：
- *     外层运行器（ps 00 / ps 00_single）调用时传 isRunner=true -> 放【上 1/3】
- *     批处理里的子步骤（PSJSX_BATCH=true）                    -> 放【下 1/3】
- *     单独跑某个步骤                                          -> 放【上 1/3】
+ *     普通窗口居中；批处理整体进度在中心上方，步骤进度在下方。
  * ★ 拿不到屏幕设置就返回 false，窗口按系统默认位置显示 —— 绝不影响弹窗本身。 */
 function placeWindowOnHostScreen(w, isRunner) {
     try {
-        if (typeof $.global.PSJSX_placeWindow !== "function") {
+        if (!$.global.PSJSX_placeWindow || !$.global.PSJSX_placeWindow.centersHostV2) {
             var p = null;
             try {
                 var raw = "" + $.fileName;

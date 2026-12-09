@@ -244,12 +244,13 @@ function AE_findAllJsonInProject(report) {
 
 var AE_jobScope = null;
 var AE_doneLabel = "AE08 已处理";
-function AE_markerExists(prop) {
+function AE_completionCount(prop) {
+    var count = 0;
     for (var i = 1; i <= prop.numKeys; i++) {
         var params = prop.keyValue(i).getParameters();
-        if (params["AE08.completed"] === "1") return true;
+        if (params["AE08.completed"] === "1") count++;
     }
-    return false;
+    return count;
 }
 function AE_markDone(scope, file) {
     var prop = scope.marker, value = new MarkerValue(AE_doneLabel);
@@ -257,6 +258,24 @@ function AE_markDone(scope, file) {
     var t = scope.anchor.inPoint, step = scope.root.frameDuration;
     while (prop.numKeys && Math.abs(prop.keyTime(prop.nearestKeyIndex(t)) - t) < 0.00001) t += step;
     prop.setValueAtTime(t, value);
+}
+// Store individual operations separately so a mask cannot suppress an unfinished style.
+function AE_hasStep(layer, step) {
+    var prop = layer.property("ADBE Marker");
+    for (var i = 1; i <= prop.numKeys; i++)
+        if (prop.keyValue(i).getParameters()["AE08.step"] === step) return true;
+    return false;
+}
+function AE_skipFinishedStep(layer, step) {
+    return !(AE_jobScope && AE_jobScope.fullReplay) && AE_hasStep(layer, step);
+}
+function AE_finishStep(layer, step) {
+    if (AE_hasStep(layer, step)) return;
+    var prop = layer.property("ADBE Marker"), value = new MarkerValue("AE08 已处理 · " + step);
+    value.setParameters({"AE08.step":step});
+    var t = layer.inPoint, frame = layer.containingComp.frameDuration;
+    while (prop.numKeys && Math.abs(prop.keyTime(prop.nearestKeyIndex(t))-t)<0.00001) t += frame;
+    prop.setValueAtTime(t,value);
 }
 function AE_bindJson(file, data) {
     var target = file.fsName.toLowerCase(), matches = [];
@@ -359,18 +378,18 @@ function AEHandoffRun(protectRepeat) {
         var data = null;
         try { data = AE_ReadJson(f); }
         catch (eR) {
-            try { AE_rptWrite("★ 读 JSON 失败：" + eR); } catch (eR2) {}
+            try { AE_rptWrite("★ 读 JSON 失败：" + String(eR)); } catch (eR2) {}
             try { AE_rptClose(); } catch (eR3) {}
-            failJobs.push({ file: f, why: "读 JSON 失败：" + eR });
+            failJobs.push({ file: f, why: "读 JSON 失败：" + String(eR) });
             continue;
         }
 
         try { AE_rptWrite("JSON 读取成功，开始应用。"); AE_rptWrite(""); } catch (eW1) {}
         try {
             AE_jobScope = protectRepeat ? AE_bindJson(f, data) : null;
-            if (AE_jobScope && AE_markerExists(AE_jobScope.marker)) {
+            if (AE_jobScope && AE_completionCount(AE_jobScope.marker) >= 2) {
                 skippedJobs.push(f);
-                AE_rptWrite("已跳过：__AE_结构 上已有 AE08 完成标记。");
+                AE_rptWrite("已跳过：__AE_结构 上已有两个 AE08 完成标记。");
             } else {
                 if (AE_Apply(data, f) === false) throw Error("部分指令未完成，请检查处理报告。");
                 okJobs.push({ file: f });
@@ -795,6 +814,12 @@ function AE_handleFolderMask(op, report) {
     var comp = fl.comp;
     var folderLayer = fl.layer;
 
+    if (AE_skipFinishedStep(folderLayer,"亮度遮罩")) {
+        var previous = null;
+        try { previous=folderLayer.trackMatteLayer; } catch (ignored) {}
+        if (previous) AE_MASK_USED[""+comp.id+"|"+previous.name] = 1;
+        return {ok:true, comp:comp, folderLayer:folderLayer};
+    }
     /* ④ 找蒙版黑白图 */
     var cands = op.maskLayerNames || [];
     if (!cands.length) cands = [nm + " mask"];
@@ -866,6 +891,12 @@ function AE_handleFolderMask(op, report) {
         try { tm = "" + folderLayer.trackMatteType; } catch (eT) {}
         report.push("    复查：文件夹层 trackMatteType = " + tm);
         report.push("    （蒙版黑白图保持原样不点亮，亮度遮罩用的就是关灯的供体层）");
+    }
+    if (ok) {
+        ok = folderLayer.trackMatteType === TrackMatteType.LUMA;
+        if (ok && typeof folderLayer.setTrackMatte === "function")
+            ok = folderLayer.trackMatteLayer && folderLayer.trackMatteLayer.index === maskLayer.index;
+        if (ok) AE_finishStep(folderLayer,"亮度遮罩");
     }
     return { ok: ok, skip: !ok, comp: comp, folderLayer: folderLayer };
 }
@@ -971,16 +1002,55 @@ function AE_resolveCompByChain(chain, report, requireLayerName) {
 }
 
 /* ===================== 读 JSON ===================== */
+/* Some ExtendScript sessions have no global JSON object. Parse JSON as data. */
+function AE_parseHandoffJson(text) {
+    text = text.replace(/^\uFEFF/, "");
+    if (typeof JSON !== "undefined" && typeof JSON.parse === "function") { try { return JSON.parse(text); } catch (nativeParseError) {} }
+    var token = /\s*(?:"((?:[^"\\\x00-\x1f]|\\(?:["\\\/bfnrt]|u[0-9a-fA-F]{4}))*)"|(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)|(true|false|null)|([\[\]{},:]))/g;
+    var kind, val, pos=0;
+    function bad() { throw Error("JSON 格式错误，位置 "+pos); }
+    function next() {
+        if(pos===text.length){kind="end";return;}
+        token.lastIndex=pos;
+        var m=token.exec(text);
+        if(!m || m.index!==pos){if(/^\s*$/.test(text.substr(pos))){kind="end";return;}bad();}
+        pos=token.lastIndex;
+        var t=m[0].replace(/^\s+/,""),c=t.charAt(0);
+        if(c==='"'){
+            kind="string";
+            val=t.substring(1,t.length-1).replace(/\\(u[0-9a-fA-F]{4}|.)/g,function(_,e){
+                if(e.charAt(0)==="u")return String.fromCharCode(parseInt(e.substr(1),16));
+                var esc={b:"\b",f:"\f",n:"\n",r:"\r",t:"\t"};
+                return esc.hasOwnProperty(e)?esc[e]:e;
+            });
+        }else if(t==="true" || t==="false" || t==="null" || /^[-\d]/.test(t)){
+            kind="literal"; if(t==="true")val=true; else if(t==="false")val=false; else if(t==="null")val=null; else val=Number(t);
+        }else kind=t;
+    }
+    function value(){
+        var result,key;
+        if(kind==="literal"||kind==="string"){result=val;next();return result;}
+        var object=kind==="{",close=object?"}":"]";
+        if(!object && kind!=="[")bad();
+        result=object?{}:[];next();
+        if(kind!==close)while(true){
+            if(object){if(kind!=="string")bad();key=val;if(key==="__proto__")bad();next();if(kind!==":")bad();next();result[key]=value();}
+            else result.push(value());
+            if(kind!==",")break;
+            next();
+        }
+        if(kind!==close)bad();next();return result;
+    }
+    next();var result=value();if(kind!=="end")bad();return result;
+}
+
 function AE_ReadJson(f) {
     if (!f || !f.exists) throw new Error("JSON 文件不存在");
     f.encoding = "UTF-8";
     if (!f.open("r")) throw new Error("打不开 JSON：" + f.fsName);
     var txt = f.read();
     f.close();
-    try {
-        if (typeof JSON !== "undefined" && JSON.parse) return JSON.parse(txt);
-    } catch (eJ) {}
-    throw new Error("这个 AE 版本的 ExtendScript 没有内置 JSON.parse，无法读取");
+    return AE_parseHandoffJson(txt);
 }
 
 /* ===================== ① 关掉 __AE_jsonCopies 合成的眼睛 ===================== */
@@ -988,6 +1058,7 @@ function AE_ReadJson(f) {
    关掉那一层（enabled=false）就等于"关掉这个合成的眼睛"。 */
 function AE_hideCopiesBox(boxName, report) {
     if (AE_jobScope) {
+        if (AE_completionCount(AE_jobScope.marker)) return true;
         AE_jobScope.anchor.enabled = false;
         return AE_jobScope.anchor.enabled === false;
     }
@@ -1040,16 +1111,18 @@ function AE_copyOneIntoComp(srcComp, srcName, origName, targetComp, report) {
         for (var dq = 1; dq <= targetComp.numLayers; dq++) {
             var dl = null;
             try { dl = targetComp.layer(dq); } catch (eDL) { continue; }
+            if (AE_hasStep(dl,"剪贴："+srcName) || (dl.comment || "").indexOf("\nAE08.copy="+srcName+"\n") >= 0) { dup=dl; break; }
             var ds = null;
             try { ds = dl.source; } catch (eDS) { continue; }
             if (!ds) continue;
             var dsn = "";
             try { dsn = "" + ds.name; } catch (eDN) { continue; }
-            if (dsn === srcName) { dup = dl; break; }
+            if (dsn === srcName || (srcLayer.source && ds.id === srcLayer.source.id && (dl.name === origName || AE_hasStep(dl,"剪贴："+srcName)))) { dup = dl; break; }
         }
     } catch (eDup) { dup = null; }
     if (dup) {
         report.push("  · 「" + srcName + "」已经复制过（目标合成本来就有），跳过复制");
+        if (AE_skipFinishedStep(dup,"剪贴："+srcName)) return dup;
         try { if (("" + dup.name) !== origName) dup.name = origName; } catch (eDup2) {}
         try { dup.enabled = true; } catch (eDup3) {}
         return dup;
@@ -1084,6 +1157,7 @@ function AE_copyOneIntoComp(srcComp, srcName, origName, targetComp, report) {
     }
 
     /* 改名（还原成 PS 里的原名）+ 移到最上面（保证顺序由调用方统一摆） */
+    newLayer.comment = (newLayer.comment || "") + "\nAE08.copy="+srcName+"\n";
     try { newLayer.name = origName; } catch (eNm) {}
     try { if (newLayer.index !== 1) newLayer.moveToBeginning(); } catch (eMv) {}
 
@@ -1114,7 +1188,7 @@ function AE_copyOneIntoComp(srcComp, srcName, origName, targetComp, report) {
  *
  * 拿不到 setTrackMatte 时（老版本 AE），退回旧办法：
  *   复制一份遮罩源层、放到副本层【上面】，再设 trackMatteType = ALPHA。 */
-function AE_applyAlphaMatte(targetComp, folderLayer, copyNames, report, matteSrcLayer) {
+function AE_applyAlphaMatte(targetComp, folderLayer, copyNames, report, matteSrcLayer, exactLayers) {
     if (!targetComp || !folderLayer) { report.push("  · 缺少目标合成或文件夹层，跳过设遮罩"); return 0; }
     var useLayer = matteSrcLayer ? matteSrcLayer : folderLayer;
     var matteSource = null;
@@ -1137,7 +1211,7 @@ function AE_applyAlphaMatte(targetComp, folderLayer, copyNames, report, matteSrc
     var done = 0;
     for (var i = 0; i < copyNames.length; i++) {
         var nm = copyNames[i];
-        var L = AE_findLayerInComp(targetComp, nm);
+        var L = exactLayers ? exactLayers[i] : AE_findLayerInComp(targetComp, nm);
         if (!L) { report.push("  ★ 找不到刚复制进来的「" + nm + "」，跳过设遮罩"); continue; }
 
         /* ---- 首选：setTrackMatte(folderLayer, ALPHA) ---- */
@@ -1813,7 +1887,8 @@ function AE_tryStyleCmd(comp, layer, prefix, id, how, report) {
     return true;
 }
 
-var AE_COLOR_PRESET = File(File($.fileName).parent.fsName + "/AE08ColorOverlay.ffx");
+var AE_STYLE_PRESET_DIR = File($.fileName).parent.fsName;
+var AE_STYLE_PRESETS = {solidFill:"AE08ColorOverlay.ffx", outerGlow:"AE08OuterGlow.ffx", dropShadow:"AE08DropShadow.ffx", frameFX:"AE08Stroke.ffx", bevelEmboss:"AE08BevelEmboss.ffx"};
 function AE_applyLayerStyle(comp, layer, m, report) {
     var active = AE_makeActive(comp, layer, report);
     if (!active.active || !active.selected) return false;
@@ -1829,15 +1904,17 @@ function AE_applyLayerStyle(comp, layer, m, report) {
         if (attempt(AE_menuCmdId(names[i], report), names[i])) return true;
     }
     if (attempt(m.cmdId, m.cn + " 固定 ID")) return true;
-    if (m.prefix !== "solidFill") return false;
+    var presetName = AE_STYLE_PRESETS[m.prefix];
+    if (!presetName) return false;
+    var preset = File(AE_STYLE_PRESET_DIR + "/" + presetName);
     try {
-        if (!AE_COLOR_PRESET.exists || comp.selectedLayers.length !== 1 ||
+        if (!preset.exists || comp.selectedLayers.length !== 1 ||
             comp.selectedLayers[0].index !== layer.index) return false;
-        layer.applyPreset(AE_COLOR_PRESET);
-        var group = layer.property("ADBE Layer Styles").property("solidFill/enabled");
-        report.push("      原生颜色叠加预设已应用；enabled=" + group.enabled);
+        layer.applyPreset(preset);
+        var group = layer.property("ADBE Layer Styles").property(m.prefix + "/enabled");
+        report.push("      原生"+m.cn+"预设已应用；enabled=" + group.enabled);
         return group.enabled === true;
-    } catch (e) { report.push("      颜色叠加预设失败：" + String(e)); return false; }
+    } catch (e) { report.push("      "+m.cn+"预设失败：" + String(e)); return false; }
 
 }
 
@@ -1936,6 +2013,9 @@ var AE_LS_PARAMS = [
     { ps: "distance",          suffix: "distance",          ae: ["Distance", "距离"],                  cn: "距离" },
     { ps: "size",              suffix: "size",              ae: ["Size", "大小"],                      cn: "大小" },
     { ps: "localLightingAngle",suffix: "localLightingAngle",ae: ["Angle", "角度"],                     cn: "角度" },
+    { ps: "highlightOpacity", suffix: "highlightOpacity", ae: ["Highlight Opacity"], cn: "Highlight Opacity" },
+    { ps: "shadowOpacity", suffix: "shadowOpacity", ae: ["Shadow Opacity"], cn: "Shadow Opacity" },
+    { ps: "localLightingAltitude", suffix: "localLightingAltitude", ae: ["Altitude"], cn: "Altitude" },
     { ps: "strengthRatio",     suffix: "strengthRatio",     ae: ["Depth", "深度"],                     cn: "深度" },
     { ps: "softness",          suffix: "softness",          ae: ["Soften", "柔化"],                    cn: "柔化" },
     { ps: "inputRange",        suffix: "inputRange",        ae: ["Range", "范围"],                     cn: "范围" },
@@ -2083,11 +2163,14 @@ function AE_setLsParams(layer, prefix, one, report) {
         }
     }
     /* 颜色单独处理（AE 要 0-1 的三元数组） */
-    if (AE_has(one, "color") && one.color && typeof one.color === "object") {
+    var colorKeys = ["color", "highlightColor", "shadowColor"];
+    for (var ck = 0; ck < colorKeys.length; ck++) {
+        var key = colorKeys[ck];
+        if (!AE_has(one, key) || !one[key] || typeof one[key] !== "object") continue;
         tried++;
-        var col = one.color;
+        var col = one[key];
         var rgb = [AE_N(col.red, 255) / 255, AE_N(col.grain, 255) / 255, AE_N(col.blue, 255) / 255];
-        var ci = AE_findLsProp(layer, prefix, "color", ["Color", "颜色"], report, "颜色");
+        var ci = AE_findLsProp(layer, prefix, key, key === "color" ? ["Color", "颜色"] : [key], report, "颜色");
         if (ci) {
             try { if (ci.p.value.length === 4) rgb.push(1); ci.p.setValue(rgb); ok++; report.push("        ✔ 颜色 = " + rgb.join(",") + "（" + ci.how + "）"); }
             catch (eC2) { report.push("        ⚠ 颜色设不上：" + eC2); miss.push("颜色"); }
@@ -2225,7 +2308,7 @@ function AE_flushStyleTasks(report) {
             if (AE_restoreLayerEffects({ layerEffects: t.effects, folder: { name: t.name },
                                          containerChain: t.chain }, report)) ok++;
         } catch (e) {
-            report.push("  ⚠ 这一项出错：" + e);
+            report.push("  ⚠ 这一项出错：" + String(e));
         }
         report.push("");
     }
@@ -2357,6 +2440,18 @@ function AE_restoreLayerEffects(op, report) {
     if (!hit) { report.push("  ★ 找不到代表文件夹「" + nm + "」的图层，无法还原样式"); return false; }
     report.push("    样式目标：合成「" + hit.comp.name + "」里的图层「" + hit.layer.name + "」（" + hit.how + "）");
 
+    if (op.layerEffects.masterFXSwitch === false) {
+        var styles=hit.layer.property("ADBE Layer Styles");
+        for(var rawKey in op.layerEffects){
+            var match=AE_lsLookup(AE_normFxKey(rawKey));
+            if(!match)continue;
+            var group=styles.property(match.prefix+"/enabled");
+            if(group && group.enabled && group.canSetEnabled)group.enabled=false;
+        }
+        report.push("  PS 图层样式总开关已关闭："+nm);
+        return true;
+    }
+    if (AE_skipFinishedStep(hit.layer,"图层样式")) return true;
     var existing = AE_listEffects(hit.layer);
     report.push("    该图层已有 " + existing.length + " 个效果" + (existing.length ? ("：" + existing.join(" | ")) : ""));
 
@@ -2493,6 +2588,7 @@ function AE_restoreLayerEffects(op, report) {
     }
     if (unmatched.length > 0) report.push("    （这些键没有对应效果，已忽略：" + unmatched.join(", ") + "）");
     report.push("  " + (okCnt > 0 ? "✔" : "⚠") + " 文件夹「" + nm + "」样式：试了 " + tried + " 个样式，应用了 " + okCnt + " 个");
+    if (okCnt === required && required > 0) AE_finishStep(hit.layer,"图层样式");
     return okCnt === required;
 }
 
@@ -2502,13 +2598,578 @@ function AE_restoreLayerEffects(op, report) {
 
 /* ===================== 主流程：应用 JSON ===================== */
 /* ===================== 主流程：应用 JSON ===================== */
+/* Read the RGB/8 layer records only. Channel data is never decoded. */
+function AE_readAdjustmentTree(file) {
+    file.encoding = "BINARY";
+    if (!file.open("r")) throw Error(file.error);
+    var pos = 0, start = -1, buf = "", limit = file.length;
+    function take(n) {
+        if (pos + n > limit || n < 0) throw Error("图层记录越界");
+        if (pos < start || pos + n > start + buf.length) {
+            if (!file.seek(pos)) throw Error("无法定位图层记录");
+            start = pos;
+            buf = file.read(Math.min(Math.max(16384, n), limit-pos));
+        }
+        var value = buf.substr(pos-start, n);
+        if (value.length !== n) throw Error("图层记录不完整");
+        pos += n;
+        return value;
+    }
+    function num(n) {
+        var v = 0, s = take(n);
+        for (var i = 0; i < n; i++) v = v*256 + s.charCodeAt(i);
+        return v;
+    }
+    function skip(n) { if (n<0 || pos+n>limit) throw Error("无效区块"); pos += n; }
+    function unicode() {
+        var count=num(4), s="";
+        if(count>32768) throw Error("无效名称长度");
+        for(var i=0;i<count;i++) s+=String.fromCharCode(num(2));
+        return s.replace(/\x00+$/g,"");
+    }
+    function gradient(end) {
+        var version=num(2), reverse=num(1); skip(1);
+        if(version!==1 && version!==3) return null;
+        var method=version===3?take(4):"Clsc";
+        unicode();
+        var count=num(2), stops=[];
+        if(count<2 || count>256 || pos+count*20>end) return null;
+        for(var i=0;i<count;i++){
+            var at=num(4)/4096, mid=num(4), mode=num(2);
+            var rgb=[num(2)/65535,num(2)/65535,num(2)/65535,1];skip(4);
+            if(mid!==50 || mode!==0 || at<0 || at>1) return null;
+            stops.push({at:reverse?1-at:at,color:rgb});
+        }
+        if(reverse) stops.reverse();
+        var alpha=num(2);
+        if(pos+alpha*10+8>end) return null;
+        for(i=0;i<alpha;i++){skip(8);if(num(2)!==255)return null;}
+        skip(6);
+        if(num(2)!==0)return null;
+        stops.method=method;
+        return stops;
+    }
+    try {
+        if(take(4)!=="8BPS")return null;
+        var version=num(2),wide=version===2?8:4;
+        if(version!==1 && version!==2)return null;
+        skip(16); if(num(2)!==8 || num(2)!==3)return null;
+        skip(num(4));skip(num(4));
+        var outer=num(wide), sectionEnd=pos+outer;
+        if(!outer || sectionEnd>limit)return null;
+        var length=num(wide),end=pos+length;
+        if(!length || end>sectionEnd)return null;
+        limit=end;
+        var count=num(2);if(count>32767)count=65536-count;
+        var records=[];
+        for(var k=0;k<count;k++){
+            skip(16);skip(num(2)*(2+wide));skip(4);var blend=take(4),opacity=num(1);
+            var clipped=num(1)!==0, visible=(num(1)&2)===0;skip(1);
+            var extra=num(4),last=pos+extra,maskSize=num(4),maskEnd=pos+maskSize,plainMask=!maskSize;
+            if(maskSize>=18){
+                var mt=num(4),ml=num(4),mb=num(4),mr=num(4),defaultAlpha=num(1),flags=num(1);
+                plainMask=(flags&2)!==0 || ((mt===mb || ml===mr) && defaultAlpha===255);
+            }
+            pos=maskEnd;skip(num(4));
+            var n=num(1),name=take(n);skip((4-(n+1)%4)%4);
+            var rec={name:name,visible:visible,clipped:clipped,section:0,blend:blend,opacity:opacity,groupClips:true,plainMask:plainMask};
+            while(pos+12<=last){
+                var sig=take(4),key=take(4);
+                if(sig!=="8BIM" && sig!=="8B64")break;
+                var longKey=/^(LMsk|Lr16|Lr32|Layr|Mt16|Mt32|Mtrn|Alph|FMsk|lnk2|FEid|FXid|PxSD)$/;
+                var size=num(version===2 && longKey.test(key)?8:4),next=pos+size;
+                if(next>last)throw Error("无效图层属性 "+key);
+                if ((key==="artb" || key==="artd" || key==="abdd") && size<=1048576) {
+                    // Descriptor key length, key, integer type, and white-background enum value.
+                    var descriptor=take(size);
+                    var board=AE_decodeBoardColor(descriptor);
+                    if(board)rec.boardColor=board;
+                }
+                if(key==="luni")rec.name=unicode();
+                if(key==="lyid" && size===4)rec.psId=num(4);
+                if(key==="lsct" || key==="lsdk"){rec.section=num(4);if(size>=12 && take(4)==="8BIM")rec.blend=take(4);}
+                if(key==="clbl" && size)rec.groupClips=num(1)!==0;
+                if(key==="vmsk" || key==="vsms")rec.plainMask=false;
+                if(key==="grdm")rec.stops=gradient(next);
+                pos=next;
+            }
+            pos=last;records.push(rec);
+        }
+        var root={children:[]}, stack=[root];
+        for(k=records.length-1;k>=0;k--){
+            var r=records[k];
+            if(r.section===3){if(stack.length<=1)throw Error("无效组结构");stack.pop();continue;}
+            stack[stack.length-1].children.push(r);
+            if(r.section===1||r.section===2){r.children=[];stack.push(r);}
+        }
+        if(stack.length!==1)throw Error("不完整组结构");
+        return root;
+    } finally {file.close();}
+}
+function AE_restoreHueAdjustments(root, entries, report) {
+    var complete = true;
+    for (var i=0;i<entries.length;i++) {
+        var entry=entries[i], path=entry.path, comp=root, layer=null;
+        if (!path || !path.length || entry.type!=="hueSaturation") continue;
+        for (var n=0;n<path.length;n++) {
+            layer=null;
+            if (!(comp instanceof CompItem)) break;
+            for (var j=1;j<=comp.numLayers;j++) {
+                var candidate=comp.layer(j);
+                if (candidate.name!==path[n]) continue;
+                if (layer) {layer=null;break;}
+                layer=candidate;
+            }
+            if (!layer) break;
+            if (n+1<path.length) comp=layer.source;
+        }
+        if (!layer || !layer.adjustmentLayer) {
+            report.push("  调整层未匹配："+path.join(" / "));
+            continue;
+        }
+        if (AE_skipFinishedStep(layer,"色相饱和度")) continue;
+        var settings=entry.settings, list=settings.adjustment;
+        if (!list || list.length!==1 || list[0].channel || list[0].localRange) {
+            report.push("  保留导入效果：分色通道尚未还原 "+path.join(" / "));
+            continue;
+        }
+        var a=list[0], colorize=settings.colorize===true;
+        if(typeof a.hue!=="number"||typeof a.saturation!=="number"||typeof a.lightness!=="number")continue;
+        var fx=layer.property("ADBE Effect Parade"), effect=fx.property("ADBE HUE SATURATION");
+        var added=false,props=[],old=[];
+        try {
+            if(!effect){effect=fx.addProperty("ADBE HUE SATURATION");added=true;}
+            var keys=colorize?["0007","0008","0009","0010"]:["0007","0004","0005","0006"];
+            var values=[colorize?1:0,a.hue,a.saturation,a.lightness];
+            for(var k=0;k<keys.length;k++){
+                var prop=effect.property("ADBE HUE SATURATION-"+keys[k]);
+                if(!prop||prop.numKeys||prop.expressionEnabled)throw Error("目标参数不可覆盖");
+                props.push(prop);old.push(prop.value);
+            }
+            for(k=0;k<props.length;k++){
+                props[k].setValue(values[k]);
+                if(Math.abs(props[k].value-values[k])>0.001)throw Error("参数回读不一致");
+            }
+            AE_finishStep(layer,"色相饱和度");
+            report.push("  ✔ 色相/饱和度 "+path.join(" / ")+" = "+values.slice(1).join(", "));
+        }catch(err){
+            if(added)effect.remove();
+            else for(var z=props.length-1;z>=0;z--){try{if(props[z].value!==old[z])props[z].setValue(old[z]);}catch(ignore){}}
+            complete=false;report.push("  ⚠ 色相/饱和度 "+path.join(" / ")+"："+err);
+        }
+    }
+    return complete;
+}
+
+function AE_clipComposite(comp,base) {
+    if(!base)return null;
+    for(var i=1;i<=comp.numLayers;i++){
+        var w=comp.layer(i);
+        if(w.comment==="AE08:clip-composite:"+base.id && w.source instanceof CompItem)return w;
+    }
+    return null;
+}
+function AE_isolateGradientClips(comp,base,report) {
+    if(AE_clipComposite(comp,base) || !(base.source instanceof CompItem) || base.parent || base.threeDLayer ||
+       !base.enabled || !base.hasTrackMatte || base.trackMatteType!==TrackMatteType.LUMA ||
+       base.blendingMode!==BlendingMode.NORMAL || base.transform.opacity.value!==100)return;
+    var clips=[],hasGradient=false,i;
+    for(i=base.index-1;i>=1;i--){
+        var l=comp.layer(i);
+        if(!l.hasTrackMatte || l.trackMatteLayer.id!==base.id)break;
+        if(l.parent || l.threeDLayer)return;
+        clips.push(l);
+        if(l.adjustmentLayer && AE_hasStep(l,"渐变映射"))hasGradient=true;
+    }
+    if(!hasGradient)return;
+    for(i=1;i<=comp.numLayers;i++){
+        var other=comp.layer(i);
+        for(var j=0;j<clips.length;j++){
+            if(other.parent && other.parent.id===clips[j].id)return;
+            if(other.hasTrackMatte && other.trackMatteLayer.id===clips[j].id)return;
+        }
+    }
+    var inner=base.duplicate();inner.name=base.name;inner.removeTrackMatte();inner.enabled=true;
+    var shift=inner.property("ADBE Effect Parade").addProperty("ADBE Shift Channels");
+    shift.property(1).setValue(9); // Full On: apply the original alpha once on the wrapper.
+    var indices=[inner.index];
+    for(i=0;i<clips.length;i++){clips[i].removeTrackMatte();indices.push(clips[i].index);}
+    indices.sort(function(a,b){return a-b;});
+    var nested=comp.layers.precompose(indices,base.name+" 颜色剪贴",true);
+    var wrap=comp.layer(indices[0]);wrap.comment="AE08:clip-composite:"+base.id;
+    wrap.setTrackMatte(base,TrackMatteType.ALPHA);base.enabled=false;
+    report.push("  ✔ 剪贴调整在组内计算，合并后应用基底遮罩："+nested.name);
+}
+function AE_gradientLuminance(fx) {
+    var levels=fx.property("ADBE Easy Levels2");
+    if(!levels || fx.property("AE08 渐变输入亮度"))return;
+    var at=levels.propertyIndex, mono=fx.addProperty("ADBE Tint");
+    mono.name="AE08 渐变输入亮度";mono.moveTo(at);
+}
+var AE_gradientPreset = File(File($.fileName).parent.fsName+"/AE08GradientCurves.ffx");
+function AE_curveWord(n) { return String.fromCharCode((n>>8)&255,n&255); }
+function AE_gradientRGB(stops,t) {
+    var k=1;
+    while(k<stops.length && t>stops[k].at)k++;
+    if(k===stops.length)return stops[k-1].color;
+    var a=stops[k-1],b=stops[k],u=Math.max(0,Math.min(1,(t-a.at)/(b.at-a.at || 1))),rgb=[];
+    for(var c=0;c<3;c++)rgb[c]=a.color[c]+u*(b.color[c]-a.color[c]);
+    return rgb;
+}
+// Select the 16 editable knots supported by AE Curves against the full 256-level response.
+function AE_gradientKnots(values) {
+    var points=[0,255];
+    while(points.length<16){
+        var worst=0,next=-1;
+        for(var c=0;c<3;c++){
+            var z=[0],u=[0],j;
+            for(j=1;j<points.length-1;j++){
+                var a=points[j-1],b=points[j],d=points[j+1],h=d-a,w=(b-a)/h,q=w*z[j-1]+2;
+                z[j]=(w-1)/q;
+                u[j]=(6*((values[d][c]-values[b][c])/(d-b)-(values[b][c]-values[a][c])/(b-a))/h-w*u[j-1])/q;
+            }
+            z[points.length-1]=0;
+            for(j=points.length-2;j>=0;j--)z[j]=z[j]*z[j+1]+u[j];
+            for(j=1;j<points.length;j++){
+                var lo=points[j-1],hi=points[j],span=hi-lo;
+                for(var x=lo+1;x<hi;x++){
+                    var t=(x-lo)/span,v=1-t;
+                    var estimate=v*values[lo][c]+t*values[hi][c]+((v*v*v-v)*z[j-1]+(t*t*t-t)*z[j])*span*span/6;
+                    var err=Math.abs(Math.max(0,Math.min(255,estimate))-values[x][c]);
+                    if(err>worst){worst=err;next=x;}
+                }
+            }
+        }
+        if(next<0 || worst<0.5)break;
+        points.push(next);points.sort(function(a,b){return a-b;});
+    }
+    return points;
+}
+function AE_gradientCurveFile(stops, sample) {
+    var src=AE_gradientPreset;src.encoding="BINARY";
+    if(!src.open("r"))throw Error("无法读取渐变曲线预设");
+    var blob;try{blob=src.read();}finally{src.close();}
+    var at=blob.indexOf("aRbsaRbp")+12;
+    if(at<12 || blob.length<at+1644)throw Error("渐变曲线预设格式错误");
+    var tables="",controls="",values=[],i,c;
+    var measured=typeof sample==="string" && /^[0-9a-fA-F]{1536}$/.test(sample);
+    for(i=0;i<256;i++){
+        var row=[],rgb=measured?null:AE_gradientRGB(stops,i/255);
+        for(c=0;c<3;c++)row.push(measured?parseInt(sample.substr(6*i+2*c,2),16):Math.round(255*rgb[c]));
+        values.push(row);
+    }
+    var points=AE_gradientKnots(values);
+    for(c=0;c<5;c++){
+        var identity=c===0||c===4, xy="",ps=identity?[0,255]:points;
+        for(i=0;i<256;i++)tables+=String.fromCharCode(identity?i:values[i][c-1]);
+        for(i=0;i<16;i++){
+            var x=i<ps.length?ps[i]:0;
+            xy+=AE_curveWord(x)+AE_curveWord(identity?x:values[x][c-1]);
+        }
+        controls+=xy+AE_curveWord(0)+AE_curveWord(ps.length)+AE_curveWord(65535)+AE_curveWord(65535);
+    }
+    var data=blob.substr(0,at+4)+tables+controls+blob.substr(at+1644);
+    var hash=0;
+    for(i=0;i<data.length;i++)hash=((hash<<5)-hash+data.charCodeAt(i))|0;
+    var dir=Folder(Folder.temp.fsName+"/AE08-gradient-presets");
+    if(!dir.exists && !dir.create())throw Error("无法创建渐变预设缓存目录");
+    var name="gradient-"+(hash>>>0).toString(16)+".ffx", cached=File(dir.fsName+"/"+name);
+    if(cached.exists){
+        cached.encoding="BINARY";
+        if(!cached.open("r"))throw Error("无法读取缓存曲线");
+        try{if(cached.read()===data)return cached;}finally{cached.close();}
+        name=""; // A hash collision must not replace a preset used by another layer.
+    }
+    var temp=File(dir.fsName+"/write-"+new Date().getTime()+"-"+Math.floor(Math.random()*1e8)+".ffx");
+    temp.encoding="BINARY";if(!temp.open("w"))throw Error("无法创建曲线预设");
+    try{if(!temp.write(data))throw Error("无法写入曲线预设");}finally{temp.close();}
+    if(name && !cached.exists && temp.rename(name))return File(dir.fsName+"/"+name);
+    return temp;
+}
+function AE_setMultiGradient(layer,rec,report) {
+    var key="多色标渐变映射", tag="AE08 渐变 RGB 曲线", mono="AE08 渐变输入亮度";
+    if(AE_skipFinishedStep(layer,key))return;
+    var c=layer.containingComp, fx=layer.property("ADBE Effect Parade");
+    var managed=AE_hasStep(layer,key) && layer.source && layer.source.mainSource instanceof SolidSource;
+    var oldName=layer.name, nativeLayer=layer, file=null, source=null, committed=false;
+    if(!managed){
+        // Replacing an animated or masked PSD carrier would discard authored work.
+        if(!rec.plainMask || layer.mask.numProperties || layer.parent || layer.threeDLayer ||
+           layer.timeRemapEnabled || AE_hasAnimatedTransform(layer) ||
+           fx.numProperties || layer.locked){
+            report.push("  ⚠ 保留含蒙版、动画或现有效果的调整层，请手动复核："+c.name+" / "+oldName);
+            return false;
+        }
+    }
+    try{
+        if(!managed){
+            nativeLayer=c.layers.addSolid([1,1,1],oldName,c.width,c.height,c.pixelAspect,c.duration);
+            source=nativeLayer.source;
+            nativeLayer.comment=layer.comment;
+            nativeLayer.moveBefore(layer);
+            nativeLayer.startTime=layer.startTime;nativeLayer.inPoint=layer.inPoint;nativeLayer.outPoint=layer.outPoint;
+            nativeLayer.adjustmentLayer=true;nativeLayer.blendingMode=layer.blendingMode;
+            nativeLayer.transform.opacity.setValue(layer.transform.opacity.value);
+            if(layer.hasTrackMatte){
+                var matte=layer.trackMatteLayer,visible=matte.enabled;
+                nativeLayer.setTrackMatte(matte,layer.trackMatteType);matte.enabled=visible;
+            }
+        }
+        var active=AE_makeActive(c,nativeLayer,report);
+        if(!active.active||!active.selected||c.selectedLayers.length!==1)throw Error("无法选中渐变调整层");
+        fx=nativeLayer.property("ADBE Effect Parade");
+        var before=fx.numProperties;
+        file=AE_gradientCurveFile(rec.stops,rec.response);
+        nativeLayer.applyPreset(file);
+        if(fx.numProperties!==before+1 || fx.property(before+1).matchName!=="ADBE CurvesCustom")throw Error("曲线添加失败");
+        var oldCurve=fx.property(tag),oldIndex=oldCurve?oldCurve.propertyIndex:0;
+        if(!fx.property(mono)){
+            fx.addProperty("ADBE Tint").moveTo(1);
+            fx.property(1).name=mono;
+            if(oldIndex)oldIndex++;
+        }
+        if(oldIndex)fx.property(oldIndex).remove();
+        fx.property(fx.numProperties).name=tag;
+        // The native adjustment samples the stack within the imported clipping comp.
+        AE_finishStep(nativeLayer,key);
+        if(!managed){
+            nativeLayer.enabled=layer.enabled;
+            layer.name="__AE_原始调整 "+oldName;layer.enabled=false;
+            nativeLayer.name=oldName;
+        }
+        committed=true;
+        report.push("  ✔ "+c.name+" / "+oldName+"："+rec.stops.length+" 个色标，AE 原生调整层");
+        return true;
+    }finally{
+        // The host can resolve the preset after applyPreset returns.
+        if(!committed && !managed && nativeLayer!==layer){nativeLayer.remove();if(source && !source.usedIn.length)source.remove();}
+    }
+}
+function AE_hasAnimatedTransform(layer){
+    var transform=layer.property("ADBE Transform Group");
+    for(var i=1;i<=transform.numProperties;i++){var p=transform.property(i);if(p.numKeys || p.expressionEnabled)return true;}
+    return false;
+}
+// AE wraps Photoshop clipping stacks in an extra comp named after the base layer.
+function AE_restoreMultiGradients(node,comp,report,seen,samples) {
+    var records=node.children,complete=true;
+    for(var i=0;i<records.length;i++){
+        var r=records[i];if(/^__AE_|^__对比/.test(r.name))continue;
+        var layer=AE_findLayerInComp(comp,r.name);
+        if(r.children && layer && layer.source instanceof CompItem){if(!AE_restoreMultiGradients(r,layer.source,report,seen,samples))complete=false;continue;}
+        if(!r.stops)continue;
+        if(layer && AE_hasStep(layer,"渐变映射"))continue;
+        var owner=comp,baseIndex=i+1;
+        while(baseIndex<records.length && records[baseIndex].clipped)baseIndex++;
+        if(r.clipped && !layer && baseIndex<records.length){
+            var base=AE_findLayerInComp(comp,records[baseIndex].name);
+            var wrap=AE_clipComposite(comp,base);
+            if(wrap)owner=wrap.source;
+            else if(base && base.source instanceof CompItem)owner=base.source;
+        }
+        var ordinal=0;
+        for(var prev=i-1;prev>=0;prev--){
+            if(owner!==comp && !records[prev].clipped)break;
+            if(records[prev].name===r.name && records[prev].stops)ordinal++;
+        }
+        var matches=[];
+        for(var n=1;n<=owner.numLayers;n++)if(owner.layer(n).name===r.name && owner.layer(n).adjustmentLayer)matches.push(owner.layer(n));
+        layer=matches[ordinal];
+        if(!layer){complete=false;report.push("  ⚠ 未定位渐变调整层："+comp.name+" / "+r.name);continue;}
+        if(AE_hasStep(layer,"渐变映射"))continue;
+        if(samples && r.psId)r.response=samples[String(r.psId)];
+        if(!seen[layer.id]){if(AE_setMultiGradient(layer,r,report)===false)complete=false;seen[layer.id]=true;}
+    }
+    return complete;
+}
+function AE_restoreAdjustmentRendering(data,report) {
+    if(!data.doc || !data.doc.name || !data.doc.path)return;
+    var file=File(data.doc.path+"/"+data.doc.name);
+    if(!file.exists){report.push("调整层复核跳过：源文件无法读取。");return;}
+    var root=AE_findRootComp(),tree=AE_readAdjustmentTree(file);
+    if(!root || !tree)return;
+    if (!data.artboardColorVersion) AE_applyBoardBackgrounds(root,AE_boardsFromTree(tree),report);
+    function visit(node,comp){
+        var names={}, refs={}, i;
+        for(i=1;i<=comp.numLayers;i++){var l=comp.layer(i),key="$"+l.name;refs[key]=refs[key]?null:l;names[key]=(names[key]||0)+1;}
+        for(i=0;i<node.children.length;i++){
+            var r=node.children[i],k="$"+r.name,layer=refs[k];
+            if(!layer && r.clipped){
+                for(var n=i+1;n<node.children.length;n++)if(!node.children[n].clipped){
+                    var wrapper=AE_clipComposite(comp,refs["$"+node.children[n].name]);
+                    if(wrapper){layer=AE_findLayerInComp(wrapper.source,r.name);if(layer)names[k]=1;}
+                    break;
+                }
+            }
+            if(!r.visible || !layer || names[k]!==1 || !layer.enabled || /^__AE_|^__对比/.test(r.name))continue;
+            if(r.children && layer.source instanceof CompItem){
+                // A visible clipping chain over an invisible base contributes no pixels.
+                var hiddenBase=false,active=false,hasClips=false;
+                for(var j=r.children.length-1;j>=0;j--){var child=r.children[j];
+                    if(!child.clipped)hiddenBase=!child.visible;
+                    if(child.visible){if(child.clipped&&hiddenBase)hasClips=true;else active=true;}
+                }
+                if(hasClips&&!active){if(AE_skipFinishedStep(layer,"隐藏剪贴组"))continue;layer.enabled=false;AE_finishStep(layer,"隐藏剪贴组");report.push("  ✔ 隐藏基底的剪贴组："+comp.name+" / "+r.name);continue;}
+                visit(r,layer.source);
+            } else if(r.stops && r.stops.length<=3 && layer.adjustmentLayer){
+                var fx=layer.property("ADBE Effect Parade");
+                var ownedGradient=AE_hasStep(layer,"渐变映射");
+                if(ownedGradient && fx) AE_gradientLuminance(fx);
+                if(AE_skipFinishedStep(layer,"渐变映射") || !fx || (fx.numProperties && !ownedGradient))continue;
+                var stops=r.stops,a=stops[0],b=stops[stops.length-1],span=b.at-a.at;
+                if(span<=0)continue;
+                var gamma=1;
+                if(stops.length===3)gamma=Math.log((stops[1].at-a.at)/span)/Math.log(0.5);
+                if(!(gamma>=0.1 && gamma<=10))continue;
+                var added=0;
+                try{
+                    if(a.at!==0||b.at!==1||gamma!==1){
+                        var levels=ownedGradient && fx.property("ADBE Easy Levels2");
+                        if(!levels){levels=fx.addProperty("ADBE Easy Levels2");added++;}
+                        levels.property(3).setValue(a.at);levels.property(4).setValue(b.at);levels.property(5).setValue(gamma);
+                    }
+                    var tintType=stops.length===2?"ADBE Tint":"ADBE Tritone";
+                    var tint=null;
+                    if(ownedGradient)for(var ti=1;ti<=fx.numProperties;ti++){var candidate=fx.property(ti);if(candidate.matchName===tintType && candidate.name!=="AE08 渐变输入亮度"){tint=candidate;break;}}
+                    if(!tint){tint=fx.addProperty(tintType);added++;}
+                    if(stops.length===2){tint.property(1).setValue(a.color);tint.property(2).setValue(b.color);}
+                    else{tint.property(1).setValue(b.color);tint.property(2).setValue(stops[1].color);tint.property(3).setValue(a.color);}
+                    AE_gradientLuminance(fx);
+                    AE_finishStep(layer,"渐变映射");
+                    report.push("  ✔ AE 原生渐变映射近似："+comp.name+" / "+r.name);
+                }catch(err){while(added-->0)fx.property(fx.numProperties).remove();throw err;}
+            }
+        }
+        for(i=0;i<node.children.length;i++){
+            var baseRec=node.children[i],target=refs["$"+baseRec.name];
+            if(target && baseRec.children && baseRec.visible && baseRec.groupClips &&
+               baseRec.opacity===255 && (baseRec.blend==="pass" || baseRec.blend==="norm"))
+                AE_isolateGradientClips(comp,target,report);
+        }
+    }
+    visit(tree,root);
+    if(!AE_restoreMultiGradients(tree,root,report,{},data.gradientSamples))throw Error("部分多色标渐变尚未还原，详见报告");
+}
+
+// Photoshop artboard descriptor, big-endian integer and IEEE 754 RGB components.
+function AE_decodeBoardColor(bytes) {
+    var key="\x00\x00\x00\x16artboardBackgroundTypelong", at=bytes.indexOf(key);
+    if(at<0)return null;
+    var kind=bytes.substr(at+key.length,4);
+    if(kind==="\x00\x00\x00\x01")return {background:"white"};
+    if(kind==="\x00\x00\x00\x02")return {background:"black"};
+    if(kind==="\x00\x00\x00\x03")return {background:"transparent"};
+    if(kind!=="\x00\x00\x00\x04")return null;
+    var color=bytes.indexOf("Clr Objc"), pos=bytes.indexOf("RGBC",color);
+    if(color<0 || pos<0)return null;
+    var keys=["Rd  ","Grn ","Bl  "], rgb=[];
+    for(var i=0;i<3;i++){
+        var tag="\x00\x00\x00\x00"+keys[i]+"doub", start=bytes.indexOf(tag,pos);
+        if(start<0)return null;
+        start+=tag.length;
+        if(start+8>bytes.length)return null;
+        var hi=bytes.charCodeAt(start),lo=bytes.charCodeAt(start+1);
+        var exponent=(hi&127)*16+(lo>>4),mantissa=lo&15;
+        for(var j=2;j<8;j++)mantissa=mantissa*256+bytes.charCodeAt(start+j);
+        var value=exponent===0?0:(1+mantissa/4503599627370496)*Math.pow(2,exponent-1023);
+        if(hi>=128 || !(value>=0 && value<=255.001))return null;
+        rgb.push(Math.min(255,value));
+    }
+    return {background:"custom",rgb:rgb};
+}
+function AE_boardsFromTree(tree) {
+    var boards=[];
+    for(var i=0;tree && i<tree.children.length;i++){
+        var node=tree.children[i];
+        if(node.children && node.boardColor)
+            boards.push({name:node.name,background:node.boardColor.background,rgb:node.boardColor.rgb});
+    }
+    return boards;
+}
+function AE_applyBoardBackgrounds(root, boards, report) {
+    if(!root || !boards)return;
+    for(var i=0;i<boards.length;i++){
+        var entry=boards[i],kind=entry.background,rgb=entry.rgb,j;
+        if(kind==="white")rgb=[255,255,255];
+        else if(kind==="black")rgb=[0,0,0];
+        else if(kind!=="custom" && kind!=="transparent")continue;
+        var matches=[];
+        for(j=1;j<=root.numLayers;j++){
+            var layer=root.layer(j);
+            if(layer.name===entry.name && layer.source instanceof CompItem)matches.push(layer.source);
+        }
+        if(matches.length!==1){report.push("画板未唯一匹配："+entry.name);continue;}
+        var board=matches[0],backing=null;
+        for(j=1;j<=board.numLayers;j++){
+            var l=board.layer(j);
+            if(l.comment==="PS07:artboard-background" || AE_hasStep(l,"画板白底")){backing=l;break;}
+        }
+        if(kind==="transparent"){if(backing)backing.enabled=false;continue;}
+        if(!rgb || rgb.length!==3)continue;
+        var color=[],valid=true;
+        for(j=0;j<3;j++){
+            if(typeof rgb[j]!=="number" || !(rgb[j]>=0 && rgb[j]<=255.001)){valid=false;break;}
+            color.push(Math.min(255,rgb[j])/255);
+        }
+        if(!valid)continue;
+        var name=kind==="white"?"PS 画板白底":"PS 画板底色";
+        if(backing){
+            var solid=backing.source && backing.source.mainSource;
+            if(!(solid instanceof SolidSource))continue;
+            var old=solid.color,changed=false;
+            for(j=0;j<3;j++)if(Math.abs(old[j]-color[j])>0.00001)changed=true;
+            if(changed){
+                var replacement=board.layers.addSolid(color,name,board.width,board.height,board.pixelAspect,board.duration);
+                try{backing.replaceSource(replacement.source,false);}finally{replacement.remove();}
+                backing.name=name;
+            }
+            backing.enabled=true;
+        }else{
+            backing=board.layers.addSolid(color,name,board.width,board.height,board.pixelAspect,board.duration);
+            backing.comment="PS07:artboard-background";backing.moveToEnd();AE_finishStep(backing,"画板底色");
+        }
+        report.push("  ✔ 画板底色："+board.name+" RGB "+rgb.join(", "));
+    }
+}
+function AE_groupDivideClips(comp, base, clips) {
+    var indices = [], members = {}, baseName = base.name, first = base.index;
+    if (base.parent || base.hasTrackMatte) throw Error("划分基底已有外部父级或遮罩");
+    for (var i = 0; i < clips.length; i++) {
+        var l = clips[i];
+        if (!l || l.parent || !l.hasTrackMatte || l.trackMatteLayer.index !== base.index)
+            throw Error("剪贴层依赖不完整");
+        indices.push(l.index);
+        members[l.index] = true;
+        first = Math.min(first, l.index);
+    }
+    indices.push(base.index);
+    members[base.index] = true;
+    indices.sort(function(a,b){return a-b;});
+    if (base.index-first+1 !== indices.length) throw Error("剪贴链内含其他图层");
+    for (i=1; i<=comp.numLayers; i++) {
+        if (members[i]) continue;
+        var other=comp.layer(i);
+        if ((other.parent && members[other.parent.index]) ||
+            (other.hasTrackMatte && members[other.trackMatteLayer.index]))
+            throw Error("剪贴链被外部图层引用");
+    }
+    var nested=comp.layers.precompose(indices, baseName+" 剪贴合成", true);
+    nested.layer(indices.length).blendingMode=BlendingMode.NORMAL;
+    var wrapper=comp.layer(first);
+    wrapper.blendingMode=BlendingMode.DIVIDE;
+    return wrapper;
+}
+
 function AE_Apply(data, f) {
+    if (AE_jobScope) AE_jobScope.fullReplay = AE_jobScope.marker.numKeys === 0;
+    var divideChains=[];
     var report = AE_mkReport();   /* push 的同时即时写进报告文件 */
     var log = [];
     function L2(s) { log.push(s); }
 
     L2("===== AE 应用 ps 07 指令（v2）=====");
     try { if (AE_RPT.path) L2("★ 本次报告会写到：" + AE_RPT.path); } catch (eP0) {}
+    if (AE_jobScope && AE_jobScope.fullReplay) L2("__AE_结构 无标记：全量执行，复用已有产物。");
     L2("JSON：" + (f ? f.fsName : "?"));
     /* ★ 明确报出"读的是哪个 JSON、内容对不对" —— 避免"AE 读了旧 JSON"这类排查困难 */
     try {
@@ -2588,8 +3249,11 @@ function AE_Apply(data, f) {
             /* ---------- kind = folderMask：给文件夹层设亮度遮罩 ---------- */
             if (kind === "folderMask") {
                 var fm = null;
-                try { fm = AE_handleFolderMask(op, report); } catch (eFM) { report.push("  ★ folderMask 处理出错：" + eFM); }
-                if (fm && fm.ok) nMatte++; else { nSkip++; complete = false; }
+                var m = op.mask || {};
+                var maskOff = (m.user || m.vector) && (!m.user || m.userEnabled === false) && (!m.vector || m.vectorEnabled === false);
+                if (maskOff) { fm={ok:true}; report.push("  PS 文件夹蒙版已关闭，保留关闭状态"); }
+                else try { fm = AE_handleFolderMask(op, report); } catch (eFM) { report.push("  ★ folderMask 处理出错：" + eFM); }
+                if (fm && fm.ok) { if (!maskOff) nMatte++; } else { nSkip++; complete = false; }
                 /* 文件夹自己的图层样式 -> 排进队列（最后统一应用） */
                 if (op.layerEffects && fm && fm.ok) {
                     AE_queueStyleTask(AE_S((op.target || {}).name, ""), op.layerEffects,
@@ -2632,6 +3296,8 @@ function AE_Apply(data, f) {
                 report.push("    （搜索返回）");
                 for (var lr = 0; lr < r.logs.length; lr++) report.push("    " + r.logs[lr]);
                 targetComp = r.comp;
+                if (!targetComp && folder.sourceBlendMode==="BlendMode.DIVIDE")
+                    targetComp=AE_resolveCompByChain(chain,report,folder.name+" 剪贴合成").comp;
             } else {
                 report.push("  · JSON 里没有 folder.containerChain，无法定位目标合成");
             }
@@ -2663,7 +3329,17 @@ function AE_Apply(data, f) {
 
             /* 在目标合成里找"名字"文件夹对应的那一层 */
             var folderName = AE_S(folder.name, "");
+            var wrappedAlready=false;
             var folderLayer = AE_findLayerInComp(targetComp, folderName);
+            var colorGroup=AE_clipComposite(targetComp,folderLayer);
+            if(colorGroup){targetComp=colorGroup.source;folderLayer=AE_findLayerInComp(targetComp,folderName);}
+            if (!folderLayer && folder.sourceBlendMode==="BlendMode.DIVIDE") {
+                var wrapper=AE_findLayerInComp(targetComp,folderName+" 剪贴合成");
+                if (wrapper && wrapper.source instanceof CompItem && (wrapper.blendingMode==BlendingMode.DIVIDE || AE_hasStep(wrapper,"划分剪贴组"))) {
+                    if(AE_jobScope && AE_jobScope.fullReplay) wrapper.blendingMode=BlendingMode.DIVIDE;
+                    targetComp=wrapper.source; folderLayer=AE_findLayerInComp(targetComp,folderName); wrappedAlready=true;
+                }
+            }
             if (!folderLayer) {
                 report.push("  ★ 在「" + targetComp.name + "」里找不到「" + folderName + "」层，跳过");
                 complete = false; nSkip++; report.push(""); continue;
@@ -2694,7 +3370,7 @@ function AE_Apply(data, f) {
 
             /* ★ ② 把副本复制进去（按 orderTopDown 的顺序，从上到下依次复制） */
             var copies = op.copies || [];
-            var madeNames = [];
+            var madeNames = [], pending = [], valid = [], locked = [];
             var madeLayers = [];
             /* ★ 先全部复制进来（copyToComp 会把新层放到最上面） */
             for (var c = 0; c < copies.length; c++) {
@@ -2703,7 +3379,10 @@ function AE_Apply(data, f) {
                 var origName = AE_S(one.originalName, AE_S(one.sourceName, srcName));
                 var nl = AE_copyOneIntoComp(srcComp, srcName, origName, targetComp, report);
                 if (nl) {
-                    nCopy++; madeNames.push(origName); madeLayers.push(nl);
+                    madeLayers[c] = nl;
+                    locked[c] = AE_skipFinishedStep(nl,"剪贴："+srcName);
+                    if (locked[c]) continue;
+                    nCopy++; valid[c] = true; pending.push(c); madeNames.push(origName);
 
                     /* ★★★ 还原不透明度：只能走 transform.opacity ★★★
                      *   实测（AE 24.6.2，本工程）：
@@ -2723,17 +3402,28 @@ function AE_Apply(data, f) {
                                         (Math.abs(__opBack - __op) < 0.5 ? "" : "（★ 回读 " + __op + " 对不上）") +
                                         "（" + origName + "）");
                         } catch (eOp) {
-                            report.push("    ⚠ 设不透明度失败（" + origName + "）：" + eOp);
+                            complete = false; valid[c] = false; report.push("    ⚠ 设不透明度失败（" + origName + "）：" + eOp);
                         }
                     }
 
-                    /* ★ 混合模式：本环境 layer.blendMode 是 undefined、
-                       ADBE Blend Mode 的 .value 一读就硬崩，所以【不碰】，
-                       只在报告里记一笔，让用户手动设。 */
-                    var __bmShort = ("" + (one.sourceBlendMode || "")).replace(/^BlendMode[.]/, "");
-                    if (__bmShort && __bmShort !== "NORMAL") {
-                        report.push("    · 混合模式 " + __bmShort + " 未自动还原（AE 该属性在此环境不可读；" +
-                                    "请手动设：「" + origName + "」）");
+                    var modeName = String(one.sourceBlendMode || "").replace(/^BlendMode[.]/, "");
+                    if (modeName) {
+                        var aliases = { SOFTLIGHT: "SOFT_LIGHT", HARDLIGHT: "HARD_LIGHT", VIVIDLIGHT: "VIVID_LIGHT",
+                            LINEARLIGHT: "LINEAR_LIGHT", PINLIGHT: "PIN_LIGHT", HARDMIX: "HARD_MIX",
+                            COLORBURN: "COLOR_BURN", COLORDODGE: "COLOR_DODGE", LINEARBURN: "LINEAR_BURN",
+                            LINEARDODGE: "ADD", DARKERCOLOR: "DARKER_COLOR", LIGHTERCOLOR: "LIGHTER_COLOR",
+                            COLORBLEND: "COLOR", EXCLUSION: "EXCLUSION" };
+                        try {
+                            var mode = BlendingMode[aliases[modeName] || modeName];
+                            if (mode === undefined) throw Error(modeName);
+                            nl.blendingMode = mode;
+                            if (nl.blendingMode != mode) throw Error("回读不一致");
+                            report.push("    ✔ 混合模式 " + modeName + "（" + origName + "）");
+                        } catch (blendError) {
+                            valid[c] = false;
+                            complete = false;
+                            report.push("    ⚠ 无法设置混合模式 " + modeName + "（" + origName + "）：" + String(blendError));
+                        }
                     }
                 } else { nSkip++; complete = false; }
             }
@@ -2741,7 +3431,7 @@ function AE_Apply(data, f) {
              *   以前是统一 moveToBeginning()，结果永远落在 index=1，
              *   而 JSON 算出来的是 index=3（文件夹上面还有「图层 22」）—— 位置全错。
              *   正确做法：用 moveBefore(folderLayer) 把副本插到文件夹层上方；
-             *   按 orderTopDown【从大到小】依次插入（最后插的在最上面），
+             *   按 orderTopDown 从小到大依次插到同一基底之前（最后插的最靠近基底），
              *   最终顺序就和 PS/JSON 一致。
              *   moveBefore 不支持时退回 moveToBeginning（至少不丢层）。 */
             try {
@@ -2752,21 +3442,25 @@ function AE_Apply(data, f) {
                 }
                 for (var oa = 0; oa < order.length; oa++) {
                     for (var ob = oa + 1; ob < order.length; ob++) {
-                        if (order[ob].o > order[oa].o) { var tmpO = order[oa]; order[oa] = order[ob]; order[ob] = tmpO; }
+                        if (order[ob].o < order[oa].o) { var tmpO = order[oa]; order[oa] = order[ob]; order[ob] = tmpO; }
                     }
                 }
-                for (var ok = 0; ok < order.length; ok++) {
+                var nextClip = folderLayer;
+                for (var ok = order.length-1; ok >= 0; ok--) {
                     var ly = madeLayers[order[ok].i];
                     if (!ly) continue;
+                    if (locked[order[ok].i]) {nextClip=ly;continue;}
+                    var destination = nextClip;
+                    nextClip = ly;
                     var placed = false;
                     try {
                         if (typeof ly.moveBefore === "function" && folderLayer) {
-                            ly.moveBefore(folderLayer);
+                            ly.moveBefore(destination);
                             placed = true;
                         }
                     } catch (eMvB) { placed = false; }
                     if (!placed) {
-                        try { if (ly.index !== 1) ly.moveToBeginning(); } catch (eMvT) {}
+                        try { if (ly.index !== 1) ly.moveToBeginning(); } catch (eMvT) {valid[order[ok].i]=false;complete=false;}
                     }
                 }
                 for (var om = 0; om < madeLayers.length; om++) {
@@ -2782,10 +3476,20 @@ function AE_Apply(data, f) {
                 /* ★ 遮罩源 = 【目标合成里的文件夹层】（= 原文档那个 名字 合成）。
                    镜像里没有遮罩源文件夹副本（PS 侧做不到，探针已证明），
                    所以这里传 null，让 AE_applyAlphaMatte 用 folderLayer 自己那份源。 */
-                var matteCount = AE_applyAlphaMatte(targetComp, folderLayer, madeNames, report, null);
+                var matteCount = 0;
+                for (var pc=0;pc<pending.length;pc++) {
+                    var ix=pending[pc], clip=madeLayers[ix];
+                    if (colorGroup || AE_applyAlphaMatte(targetComp,folderLayer,[clip.name],report,null,[clip])) {
+                        matteCount++;
+                        if(valid[ix]) AE_finishStep(clip,"剪贴："+copies[ix].name);
+                    }
+                }
                 if (matteCount !== madeNames.length) complete = false;
                 nMatte += matteCount;
-            }
+                }
+            if (!wrappedAlready && madeLayers.length === copies.length && copies.length && folder.sourceBlendMode === "BlendMode.DIVIDE" &&
+                    folder.blendClipped !== false)
+                    divideChains.push({comp:targetComp,base:folderLayer,clips:madeLayers});
 
             /* ★★ 文件夹的图层样式 ★★
                ps 07 现在给的是 folderStyles 数组（文件夹链上每一层 + 目标文件夹，
@@ -2813,8 +3517,14 @@ function AE_Apply(data, f) {
            原因：AE 的图层样式走异步工作队列（BEE_WorkQueue），
            如果在做其它图层操作的中途加样式、或者没结算就关工程，
            AE 会在 BEE_WorkQueue_PreCloseProject 处崩溃（用户实测）。 */
+        try { AE_applyBoardBackgrounds(AE_findRootComp(),data.artboards,report); if (data.adjustmentLayers && !AE_restoreHueAdjustments(AE_findRootComp(),data.adjustmentLayers,report)) complete=false; AE_restoreAdjustmentRendering(data, report); } catch (adjError) { complete = false; report.push("调整层复核失败："+adjError); }
         try { nFx += AE_flushStyleTasks(report); } catch (eFl) { complete = false; report.push("  ⚠ 样式统一应用出错：" + eFl); }
 
+        for (var dc=0;dc<divideChains.length;dc++) {
+            var task=divideChains[dc];
+            try { var wrapped=AE_groupDivideClips(task.comp,task.base,task.clips);AE_finishStep(wrapped,"划分剪贴组");report.push("  ✔ 剪贴合成整体划分："+wrapped.name); }
+            catch(err){complete=false;report.push("  ⚠ 划分剪贴合成未完成："+String(err));}
+        }
         if (nFx < AE_STYLE_TASKS.length || !nHide) complete = false;
         if (AE_jobScope && complete) AE_markDone(AE_jobScope, f);
 

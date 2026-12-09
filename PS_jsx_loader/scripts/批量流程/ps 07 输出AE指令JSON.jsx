@@ -1,4 +1,4 @@
-#target photoshop
+﻿#target photoshop
 /* ==========================================================================
  * ps 07 输出 AE 指令 JSON
  * --------------------------------------------------------------------------
@@ -114,6 +114,62 @@ function jsonObj(o) {
 /* ==========================================================================
  * 二、ActionDescriptor -> 普通对象（图层样式等描述符靠它序列化）
  * ========================================================================== */
+function sampleGradientResponse(doc, layer) {
+    var sid=stringIDToTypeID, ref=new ActionReference();
+    ref.putIdentifier(sid("layer"),layer.id);
+    var list=executeActionGet(ref).getList(sid("adjustment"));
+    var settings=list.getObjectValue(0), kind=list.getObjectType(0);
+    var ramp=File(Folder.temp.fsName+"/ps07-ramp-"+new Date().getTime()+"-"+Math.floor(Math.random()*1e8)+".bmp");
+    var output=File(ramp.fsName+".bmp"),sample=null;
+    function little(n,size){var str="";for(var i=0;i<size;i++){str+=String.fromCharCode(n&255);n=Math.floor(n/256);}return str;}
+    try {
+        var pixels="";for(var i=0;i<256;i++)pixels+=String.fromCharCode(i,i,i);
+        var header="BM"+little(822,4)+little(0,4)+little(54,4)+little(40,4)+little(256,4)+little(1,4)+little(1,2)+little(24,2)+little(0,4)+little(768,4)+little(0,4)+little(0,4)+little(0,4)+little(0,4);
+        ramp.encoding="BINARY";if(!ramp.open("w"))throw Error("无法创建灰阶样本");
+        try{if(!ramp.write(header+pixels))throw Error("灰阶样本写入失败");}finally{ramp.close();}
+        sample=app.open(ramp);
+        var target=new ActionReference(),cmd=new ActionDescriptor(),using=new ActionDescriptor();
+        target.putClass(sid("adjustmentLayer"));cmd.putReference(sid("null"),target);
+        using.putObject(sid("type"),kind,settings);cmd.putObject(sid("using"),sid("adjustmentLayer"),using);
+        executeAction(sid("make"),cmd,DialogModes.NO);
+        sample.flatten();
+        var opts=new BMPSaveOptions();opts.depth=BMPDepthType.TWENTYFOUR;opts.alphaChannels=false;
+        sample.saveAs(output,opts,true);
+        output.encoding="BINARY";if(!output.open("r"))throw Error("无法读取渐变样本");
+        var raw;try{raw=output.read();}finally{output.close();}
+        var start=raw.charCodeAt(10)+raw.charCodeAt(11)*256;
+        if(raw.substr(0,2)!=="BM" || raw.charCodeAt(28)!==24 || raw.length<start+768)throw Error("渐变样本格式错误");
+        var hex="0123456789abcdef",result="";
+        for(i=0;i<256;i++)for(var c=2;c>=0;c--){var v=raw.charCodeAt(start+i*3+c);result+=hex.charAt(v>>4)+hex.charAt(v&15);}
+        return result;
+    } finally {
+        if(sample)sample.close(SaveOptions.DONOTSAVECHANGES);
+        app.activeDocument=doc;if(ramp.exists)ramp.remove();if(output.exists)output.remove();
+    }
+}
+function collectHueAdjustments(doc, gradientSamples) {
+    var result = [];
+    var s = stringIDToTypeID;
+    function visit(group, path) {
+        for (var i = 0; i < group.layers.length; i++) {
+            var l = group.layers[i];
+            if (/^__AE_|^__对比/.test(l.name)) continue;
+            var next = path.concat([l.name]);
+            if (l.typename === "LayerSet") visit(l, next);
+            else if (l.kind === LayerKind.GRADIENTMAP && doc.mode===DocumentMode.RGB) {
+                gradientSamples[String(l.id)]=sampleGradientResponse(doc,l);
+            } else if (l.kind === LayerKind.HUESATURATION) {
+                var ref = new ActionReference();
+                ref.putIdentifier(s("layer"), l.id);
+                var adj = executeActionGet(ref).getList(s("adjustment")).getObjectValue(0);
+                result.push({path: next, layerId: l.id, type: "hueSaturation", settings: descToObj(adj,T)});
+            }
+        }
+    }
+    visit(doc, []);
+    return result;
+}
+
 function DVT() {
     var d = {};
     function g(name, fallback) {
@@ -275,13 +331,11 @@ function nowMs() { return (new Date()).getTime(); }
  * 这里只负责按需加载一次并调用。
  *
  * ★ 分两层（解决"ps 00_single 的进度条被子步骤的进度条盖住"）：
- *     外层运行器（ps 00 / ps 00_single）调用时传 isRunner=true -> 放【上 1/3】
- *     批处理里的子步骤（PSJSX_BATCH=true）                    -> 放【下 1/3】
- *     单独跑某个步骤                                          -> 放【上 1/3】
+ *     普通窗口居中；批处理整体进度在中心上方，步骤进度在下方。
  * ★ 拿不到屏幕设置就返回 false，窗口按系统默认位置显示 —— 绝不影响弹窗本身。 */
 function placeWindowOnHostScreen(w, isRunner) {
     try {
-        if (typeof $.global.PSJSX_placeWindow !== "function") {
+        if (!$.global.PSJSX_placeWindow || !$.global.PSJSX_placeWindow.centersHostV2) {
             var p = null;
             try {
                 var raw = "" + $.fileName;
@@ -357,6 +411,10 @@ function isAdjustment(L) {
     try { var kk = sid("layerKind"); if (kk !== false && d.hasKey(kk)) return (d.getInteger(kk) === 2); } catch (e2) {}
     return false;
 }
+function optionalLayerFlag(desc, name) {
+    var k=stringIDToTypeID(name);
+    return desc && desc.hasKey(k) ? desc.getBoolean(k) : null;
+}
 function hasUserMask(L) { var d = descOf(L); if (!d) return false; return keyTrue(d, "hasUserMask"); }
 function hasVectorMask(L) { var d = descOf(L); if (!d) return false; return keyTrue(d, "hasVectorMask"); }
 
@@ -385,7 +443,9 @@ function layerEffectsOf(L) {
     try {
         var k = sid("layerEffects");
         if (k === false || !d.hasKey(k)) return null;
-        return d.getObjectValue(k);
+        var effects=d.getObjectValue(k),visible=sid("layerFXVisible");
+        if(d.hasKey(visible))effects.putBoolean(sid("masterFXSwitch"),d.getBoolean(visible));
+        return effects;
     } catch (e) { return null; }
 }
 
@@ -541,7 +601,7 @@ function scanDoc() {
             var L = arr[i];
             var nm = safeName(L);
             if (nm.length >= 4 && nm.substring(0, 4) === "__对比") continue;
-            if (nm.length >= 6 && nm.substring(0, 6) === "__AE_") continue;   // 本脚本自己生成的副本
+            if (nm.indexOf("__AE_") === 0) continue;   // 本脚本自己生成的副本
 
             if (isGroup(L)) {
                 /* ★★ 所有文件夹都记下来（不管有没有蒙版）★★
@@ -579,7 +639,7 @@ function scanDoc() {
                 while (k < arr.length && isClipped(arr[k])) {
                     var cn = safeName(arr[k]);
                     if (!(cn.length >= 4 && cn.substring(0, 4) === "__对比") &&
-                        !(cn.length >= 6 && cn.substring(0, 6) === "__AE_")) {
+                        !(cn.indexOf("__AE_") === 0)) {
                         clipIds.push(getId(arr[k]));
                     }
                     k++;
@@ -1098,34 +1158,62 @@ function collectFolderStyles(chain, targetId, targetName, logOut) {
 /* ★ 递归删除"名字以指定前缀开头"的图层/组，返回被删掉的名字列表。
  * 用于清理本脚本自己的产物（__AE_结构 / __AE_jsonCopies / __probe_ / __AE_JSON）。
  * 注意：容器既可以是 Document 也可以是 LayerSet，两者都有 .layers。 */
-function sweepMyArtifacts(container, prefixes) {
+function sweepMyArtifacts(container) {
     var removed = [];
-    function startsWith(s, p) { return (s.length >= p.length && s.substring(0, p.length) === p); }
-    function match(nm) {
-        for (var p = 0; p < prefixes.length; p++) { if (startsWith(nm, prefixes[p])) return prefixes[p]; }
-        return "";
-    }
-    function walk(c, depth) {
-        if (depth > 20) return;
-        var arr = null;
-        try { arr = c.layers; } catch (e0) { return; }
-        if (!arr) return;
-        for (var i = arr.length - 1; i >= 0; i--) {
-            var L = null;
-            try { L = arr[i]; } catch (e1) { continue; }
-            var nm = "";
-            try { nm = safeName(L); } catch (e2) { nm = ""; }
-            if (match(nm)) {
-                try { L.remove(); removed.push(nm); continue; }
-                catch (e3) { try { L.visible = false; } catch (e4) {}; removed.push(nm + "（删不掉，已关灯）"); continue; }
-            }
-            var isSet = false;
-            try { isSet = (L.typename === "LayerSet"); } catch (e5) { isSet = false; }
-            if (isSet) walk(L, depth + 1);
+    function walk(parent) {
+        for(var i=parent.layers.length-1;i>=0;i--){
+            var l=parent.layers[i], name=l.name, group=isGroup(l);
+            if ((group && /^(?:__AE_结构|__AE_jsonCopies)(?: (?:拷贝|copy)(?: [0-9]+)?)?$/.test(name)) ||
+                (!group && l.kind===LayerKind.TEXT && /^__AE_JSON(?: (?:拷贝|copy)(?: [0-9]+)?)?$/.test(name))) {
+                l.remove();removed.push(name);
+            } else if(group) walk(l);
         }
     }
-    walk(container, 0);
+    walk(container);
     return removed;
+}
+function artboardBackgrounds(doc) {
+    var out=[], s=stringIDToTypeID;
+    for(var i=0;i<doc.layerSets.length;i++){
+        var layer=doc.layerSets[i], desc=descOf(layer);
+        if(!desc || !desc.hasKey(s("artboard")))continue;
+        var ab=desc.getObjectValue(s("artboard"));
+        if(!ab.hasKey(s("artboardBackgroundType")))continue;
+        var type=ab.getInteger(s("artboardBackgroundType"));
+        var names=["","white","black","transparent","custom"];
+        if(!names[type])continue;
+        var entry={name:layer.name,background:names[type]};
+        if(type===4){
+            var colorKey=charIDToTypeID("Clr ");
+            if(!ab.hasKey(colorKey))continue;
+            var color=ab.getObjectValue(colorKey);
+            entry.rgb=[color.getDouble(charIDToTypeID("Rd  ")),color.getDouble(charIDToTypeID("Grn ")),color.getDouble(charIDToTypeID("Bl  "))];
+        }
+        out.push(entry);
+    }
+    return out;
+}
+function replaceJson(dest, json) {
+    var path=dest.fsName, name=dest.name;
+    var suffix=".ps07-"+(new Date()).getTime()+"-"+Math.floor(Math.random()*1000000);
+    var tmp=File(path+suffix+".tmp"), old=File(path+suffix+".old"), moved=false;
+    try {
+        tmp.encoding="UTF-8";
+        if(!tmp.open("w"))throw Error(tmp.error || "不能创建临时 JSON");
+        try {if(!tmp.write(json))throw Error(tmp.error || "JSON 写入失败");}finally{tmp.close();}
+        tmp.encoding="UTF-8";
+        if(!tmp.open("r"))throw Error("无法复核临时 JSON");
+        try {if(tmp.read()!==json)throw Error("JSON 写入校验失败");}finally{tmp.close();}
+        if(dest.exists){
+            if(!dest.rename(old.name))throw Error("无法替换原 JSON："+path);
+            moved=true;
+        }
+        if(!tmp.rename(name))throw Error("无法发布新 JSON："+path);
+        if(moved)old.remove();
+    } catch(err){
+        if(moved && !File(path).exists && !old.rename(name))throw Error("恢复原 JSON 失败，备份在 "+old.fsName);
+        throw err;
+    } finally {var leftover=File(path+suffix+".tmp");if(leftover.exists)leftover.remove();}
 }
 
 function doWorkInner() {
@@ -1136,20 +1224,6 @@ function doWorkInner() {
     MIRROR_ROOT = null;
     mirrorCreatedLog = [];
     var t0 = nowMs();
-    /* ★★★ 开头清理：全文档【递归】扫，按【名字前缀】删本脚本的产物 ★★★
-     * 为什么改成递归 + 前缀（2026-12-02 实测）：
-     *   原来的写法只扫【文档顶层】、而且要求名字完全相等。
-     *   但这个文档有【画板】，上一轮的 __AE_结构 可能不在顶层（或在别的组里），
-     *   于是清理扫不到 -> 又新建一个 -> 文档里出现两个 __AE_结构、
-     *   两个里面的 __AE_JSON 路径文字层（用户看到"两个 JSON 路径文字层"）。
-     * 现在的规则：只要名字以这些前缀开头，无论在哪一层，一律删。
-     *   __AE_结构 / __AE_jsonCopies / __probe_ / __AE_JSON
-     * 这些都是本脚本/探针的专用名字，用户不会拿来命名自己的图层。 */
-    try {
-        var cleaned = sweepMyArtifacts(DOC, ["__AE_结构", "__AE_jsonCopies", "__probe_", "__AE_JSON"]);
-        if (cleaned.length > 0) R.notes.push("开头清理上次遗留：" + cleaned.join("；"));
-    } catch (eClean0) { R.notes.push("开头清理出错：" + cleanMsg("" + eClean0)); }
-
     var scan = scanDoc();
     R.folders = scan.folders.length;
     /* ★ foldersWithMask 只统计【真的带蒙版】的文件夹（scan.folders 现在包含所有文件夹） */
@@ -1242,11 +1316,14 @@ function doWorkInner() {
             /* ★ 容器链：AE 用它从主合成一层层走进【包含这个文件夹的合成】 */
             containerChain: containerChainOf(f.path),
             /* ★ ps 06 生成的蒙版黑白图图层名（AE 用它当【亮度遮罩】的源） */
-            maskLayerNames: findMaskLayerNames(f.name, f),
+            maskLayerNames: masked ? findMaskLayerNames(f.name, byId(f.id)) : [],
             mask: { user: f.hasUserMask, vector: f.hasVectorMask },
             visible: f.visible
         };
         if (masked) {
+            var maskDesc = descOf(byId(f.id));
+            op.mask.userEnabled = optionalLayerFlag(maskDesc, "userMaskEnabled");
+            op.mask.vectorEnabled = optionalLayerFlag(maskDesc, "vectorMaskEnabled");
             if (op.maskLayerNames.length === 0) {
                 R.notes.push("· ★ 文件夹「" + f.name + "」有蒙版，但没找到 ps 06 生成的黑白图（名字应为「" + f.name + " mask」）——" +
                              "AE 端会设不上亮度遮罩，请确认跑过 ps 06");
@@ -1318,6 +1395,12 @@ function doWorkInner() {
             originals: [],
             copies: []
         };
+
+        var clipBase = byId(seg.folderId);
+        if (clipBase) {
+            segOp.folder.sourceBlendMode = String(clipBase.blendMode);
+            segOp.folder.blendClipped = optionalLayerFlag(descOf(clipBase), "blendClipped");
+        }
 
         /* 从【最下面那个剪贴层】开始复制（这样每次插到最上方时顺序不会乱），
            但 JSON 里按原顺序（从上到下）记录 */
@@ -1495,18 +1578,7 @@ function doWorkInner() {
             R.notes.push("⚠ 镜像结构没建成，副本留在 __AE_jsonCopies 里");
         }
 
-        /* copy/paste 不会改动原来的剪贴链，所以理论上不需要重扫；
-           但为了让"多段"情况下的 id 更稳，还是刷新一下后续段落的 id。 */
-        if (c + 1 < scan.clipAboveFolder.length) {
-            var rs = scanDoc();
-            /* 只更新还没处理的那几段的 id */
-            for (var z = c + 1; z < scan.clipAboveFolder.length; z++) {
-                if (rs.clipAboveFolder[z]) {
-                    scan.clipAboveFolder[z].clipIds = rs.clipAboveFolder[z].clipIds;
-                    scan.clipAboveFolder[z].folderId = rs.clipAboveFolder[z].folderId;
-                }
-            }
-        }
+
     }
 
     /* ★ 收尾：__AE_jsonCopies 只是个中转文件夹 —— 副本都搬进镜像之后它就空了。
@@ -1530,7 +1602,6 @@ function doWorkInner() {
         } catch (eClean) { R.notes.push("收尾清理中转文件夹出错：" + cleanMsg("" + eClean)); }
     }
 
-    var __final = { ops: ops, scan: scan };
     var __final = { ops: ops, scan: scan };
     try { $.global.PSJSX_07_RESULT = __final; } catch (eF) {}
     return __final;
@@ -1650,14 +1721,21 @@ try {
             plog("生效选项：记录图层样式=" + (OPTIONS.recordFolderFx ? "开" : "关") +
                  "，建对比层=" + (OPTIONS.makeDiffLayer ? "开" : "关"));
 
+            var priorState=DOC.activeHistoryState;
+            var baseSnap = safeSnap();
+            var cleaned=sweepMyArtifacts(DOC);
+            if(cleaned.length)plog("替换旧产物："+cleaned.join(" / "));
             if (OPTIONS.makeDiffLayer && (!batchOn() || $.global.PSJSX_DIFF_OK === true)) createStepCompare(DOC, OPTIONS.diffName);
             /* ★ 动手前记结构基线 */
+            var gradientSamples={};
+            var hueAdjustments = collectHueAdjustments(DOC,gradientSamples);
             var baseSnap = safeSnap();
             var tStart = nowMs();
             /* ★★ 整批包进【一个】历史步骤：出问题 Ctrl+Z 一次全撤 */
             var res = null;
             var histOK = false;
             try {
+                $.global.PSJSX_07_RESULT=null;
                 try { $.global.PSJSX_HOOK = doWork; } catch (eG) {}
                 DOC.suspendHistory("ps07 输出AE指令JSON", "PSJSX_HOOK()");
                 histOK = true;
@@ -1667,7 +1745,7 @@ try {
             }
             /* suspendHistory 是字符串调用，返回值拿不到，所以走全局变量传回来 */
             try { if (histOK && $.global.PSJSX_07_RESULT) res = $.global.PSJSX_07_RESULT; } catch (eR) {}
-            if (!res) res = { ops: [], scan: { folders: [], clipAboveFolder: [] } };
+            if (!res || res.error || R.abort || R.failed.length) throw Error(R.failed.join(" / ") || "PS07 未完成");
             if (!res.scan) res.scan = { folders: [], clipAboveFolder: [] };
             if (!res.ops) res.ops = [];
             R.elapsed = Math.round((nowMs() - tStart) / 100) / 10;
@@ -1726,9 +1804,14 @@ try {
                     folderEffectsRecorded: R.fx,
                     aborted: R.abort
                 },
+                artboardColorVersion: 1,
+                artboards: artboardBackgrounds(DOC),
+                adjustmentLayers: hueAdjustments,
+                gradientSamples: gradientSamples,
                 ops: res.ops
             };
 
+            if (R.failed.length) throw Error(R.failed.join(" / "));
             var json = jsonObj(out);
             var dest = null, destPath = "(未写出)";
             try {
@@ -1747,15 +1830,11 @@ try {
                 } else {
                     dest = File(baseDir + "/" + DOC.name.replace(/\.[^.]+$/, "") + "_ae.json");
                 }
-                dest.encoding = "UTF-8";
-                dest.open("w");
-                dest.write(json);
-                dest.close();
                 destPath = dest.fsName;
-                plog("JSON 已写出：" + destPath + "（" + json.length + " 字符）");
+                plog("JSON 目标：" + destPath + "（" + json.length + " 字符）");
             } catch (eW) {
                 plog("★ 写 JSON 失败：" + cleanMsg("" + eW));
-                destPath = "(写失败：" + cleanMsg("" + eW) + ")";
+                throw eW;
             }
 
             /* ★★★ 把 JSON 的完整路径写进镜像根里的一个【隐藏文字层】 ★★★
@@ -1786,7 +1865,7 @@ try {
                     R.notes.push("已把 JSON 路径写进隐藏文字层「__AE_JSON」（" + (MIRROR_ROOT ? "镜像根" : "文档顶层") + "）：" + destPath);
                     plog("已写 JSON 路径到隐藏文字层「__AE_JSON」（" + destPath.length + " 字符）");
                 } catch (eJl) {
-                    plog("★ 写 JSON 路径文字层失败：" + cleanMsg("" + eJl));
+                    throw eJl;
                 }
             } else {
                 plog("（跳过写 JSON 路径：JSON 没写成功）");
@@ -1798,6 +1877,8 @@ try {
             plog("文件夹共 " + R.foldersTotal + " 个（带蒙版 " + R.foldersWithMask + " 个；有图层样式 " + R.foldersWithStyles + " 个）；" +
          "文件夹上方的剪贴段 " + res.scan.clipAboveFolder.length + " 段");
             plog("复制的剪贴层 " + R.copies + " 个；记录到图层样式的数量 " + R.fx + " 个");
+            replaceJson(dest,json);
+            priorState=null;
             plog("镜像结构：" + (MIRROR_ROOT ? ("已建「" + MIRROR_NAME + "」（关灯）") : "未建"));
             for (var ml = 0; ml < mirrorCreatedLog.length; ml++) plog("  " + mirrorCreatedLog[ml]);
             for (var n = 0; n < R.notes.length; n++) plog("  " + R.notes[n]);
@@ -1821,6 +1902,7 @@ try {
         }
     }
 } catch (eMain) {
+    if(priorState && DOC){try{DOC.activeHistoryState=priorState;}catch(rollback){eMain=Error(String(eMain)+"；历史回退失败："+String(rollback));}}
     stepMark("FAIL|" + eMain);
     try { pbClose(); } catch (eP) {}
     try {

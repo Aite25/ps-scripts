@@ -38,13 +38,12 @@
 /* ==========================================================================
  * 弹窗位置：放到副屏（屏幕矩形来自 %TEMP%\psjsx_screen_manual.txt）
  * --------------------------------------------------------------------------
- * 本工具不在批量流程里，所以用【独立工具】位置（屏幕靠右偏上）：
- * 批量流程的进度条（ps 00 / ps 00_single）都是横向居中的，靠右放不会盖住它们。
+ * 本工具的选项及进度窗口都在 Photoshop 窗口中央显示。
  * 拿不到屏幕设置就按系统默认位置显示，不影响功能。
  * ========================================================================== */
 function placeWindowOnHostScreen(w, isStandalone) {
     try {
-        if (typeof $.global.PSJSX_placeWindow !== "function") {
+        if (!$.global.PSJSX_placeWindow || !$.global.PSJSX_placeWindow.centersHostV2) {
             var p = null;
             try {
                 var raw = "" + $.fileName;
@@ -123,10 +122,10 @@ function walk(container, fn) {
         if (isGroup(arr[i])) walk(arr[i], fn);
     }
 }
-function byId(id) {
-    var f = null;
-    walk(DOC, function (L) { if (!f && getId(L) === id) f = L; });
-    return f;
+function selectLayerById(id) {
+    if (!selectById(id)) return null;
+    var layer = DOC.activeLayer;
+    return getId(layer) === id ? layer : null;
 }
 
 /* ---- 描述符 ---- */
@@ -293,8 +292,6 @@ function bakeByEmptyMerge(L) {
     try { vis = (L.visible !== false); } catch (eV0) {}
     try { wasClipped = (L.grouped === true); } catch (eG0) {}
 
-    if (!selectById(id)) throw new Error("选不中图层");
-
     var empty = null;
     try { empty = DOC.artLayers.add(); }
     catch (eA) { throw new Error("新建空图层失败：" + cleanMsg("" + eA)); }
@@ -309,10 +306,9 @@ function bakeByEmptyMerge(L) {
     /* ★ 关键：建完空层后活动图层是空层，合并前必须重新选中目标层 */
     if (!selectById(id)) throw new Error("重新选中目标层失败");
 
-    var idsBefore = layerIdSet();
-    var countBefore = countLayers(DOC);
+    var before = layerSnapshot();
     mergeDown();
-    var countAfter = countLayers(DOC);
+    var after = layerSnapshot();
 
     var merged = null;
     try { merged = DOC.activeLayer; } catch (eL) {}
@@ -320,7 +316,7 @@ function bakeByEmptyMerge(L) {
 
     /* 校验：只允许"我自己建的那个空层"消失，别的图层一个都不许少 */
     var warn = "";
-    var lost = idsLostExcept(idsBefore, emptyId);
+    var lost = unexpectedLosses(before, after, id, emptyId);
     if (lost.length > 0) warn = "★ 合并时少了 " + lost.length + " 个不该少的图层：" + lost.slice(0, 3).join(" / ");
 
     /* 还原（名字不还原就会被叫成"图层 N"；混合模式不还原外观会变） */
@@ -341,29 +337,28 @@ function bakeByEmptyMerge(L) {
         }
     }
 
-    return { id: getId(merged), warn: warn, countDelta: (countBefore - countAfter) };
+    return { layer: merged, warn: warn, countDelta: before.count - after.count };
 }
 
 /* ---- 空对象合并要用的小工具（与 ps 03 一致）---- */
 function mergeDown() {
     executeAction(cid("Mrg2"), new ActionDescriptor(), DialogModes.NO);
 }
-function countLayers(container) {
-    var n = 0;
-    walk(container, function () { n++; });
-    return n;
+function layerSnapshot() {
+    var snapshot = { count: 0, names: {} };
+    walk(DOC, function (layer) {
+        snapshot.count++;
+        var id = getId(layer);
+        if (id >= 0) snapshot.names[id] = safeName(layer);
+    });
+    return snapshot;
 }
-function layerIdSet() {
-    var map = {};
-    walk(DOC, function (L) { var id = getId(L); if (id >= 0) map[id] = safeName(L); });
-    return map;
-}
-function idsLostExcept(before, emptyId) {
-    var after = layerIdSet();
+function unexpectedLosses(before, after, targetId, emptyId) {
     var lost = [];
-    for (var id in before) {
-        if (parseInt(id, 10) === emptyId) continue;      /* 自己建的空层消失是正常的 */
-        if (!after[id]) lost.push(before[id]);
+    for (var id in before.names) {
+        // 合并结果可能沿用任一输入层的 ID；其余图层都必须保留。
+        if (Number(id) === emptyId || Number(id) === targetId) continue;
+        if (!after.names.hasOwnProperty(id)) lost.push(before.names[id]);
     }
     return lost;
 }
@@ -428,29 +423,41 @@ function stampVisible() {
         return true;
     } catch (e2) { return false; }
 }
+function enclosingArtboard(layer) {
+    for (var node = layer; node && node.typename !== "Document"; node = node.parent) {
+        if (isGroup(node) && keyExists(descOf(node), "artboard")) return node;
+    }
+    return null;
+}
 function makeDiffBody() {
+    var madeId = -1;
     try {
+        var board = enclosingArtboard(DOC.activeLayer);
         clearOldDiff();
         selectTopVisible();
-        if (!stampVisible()) throw new Error("盖印失败（MrgV 与备用方式都不行）");
-
+        var previousId = getId(DOC.activeLayer);
+        if (!stampVisible()) throw new Error("盖印失败");
         var made = DOC.activeLayer;
-        try { made.name = DIFF_NAME; } catch (eN) {}
-        try {
-            var top = DOC.layers[0];
-            if (getId(top) !== getId(made)) made.move(top, ElementPlacement.PLACEBEFORE);
-        } catch (eM) {}
-        made = byId(getId(made)) || made;
-        if (made.parent !== DOC) throw new Error("对比层没能移到文档最顶层");
-
-        try { made.blendMode = BlendMode.DIFFERENCE; }
-        catch (eB) { try { made.remove(); } catch (eB2) {} throw new Error("设差值失败"); }
-
-        /* 建完立刻关灯（差值层可见时整个画面会变样；想看时手动点开） */
-        try { made.visible = false; } catch (eVis) {}
+        if (getId(made) === previousId) throw new Error("盖印未生成独立图层");
+        madeId = getId(made);
+        made.name = DIFF_NAME;
+        var container = board || enclosingArtboard(made) || DOC;
+        var top = container.layers[0];
+        if (getId(top) !== madeId) made.move(top, ElementPlacement.PLACEBEFORE);
+        made = selectLayerById(madeId);
+        if (!made || getId(container.layers[0]) !== madeId) throw new Error("对比层定位失败");
+        made.blendMode = BlendMode.DIFFERENCE;
+        made.visible = false;
+        var desc = descOf(made);
+        if (!desc || desc.getEnumerationValue(sid("mode")) !== sid("difference") || made.visible)
+            throw new Error("对比层差值模式或隐藏状态回读失败");
         R.diffMade = true;
     } catch (e) {
-        R.diffWhy = cleanMsg("" + e);
+        if (madeId >= 0) {
+            var unfinished = selectLayerById(madeId);
+            if (unfinished) unfinished.remove();
+        }
+        R.diffWhy = cleanMsg(String(e));
     }
 }
 
@@ -482,7 +489,7 @@ function pbOpen(total, title) {
         PB.bar = PB.win.add("progressbar", undefined, 0, (total > 0 ? total : 1));
         try { PB.bar.preferredSize.width = 360; } catch (e1) {}
         try { PB.win.preferredSize.width = 400; } catch (e2) {}
-        /* ★ 放到副屏靠右（独立工具位置），不挡批量流程的进度条 */
+        /* ★ 在 Photoshop 窗口居中 */
     try { placeWindowOnHostScreen(PB.win, true); } catch (ePW1) {}
     PB.win.show();
     } catch (e) { PB.win = null; }
@@ -583,9 +590,8 @@ function doWork() {
         var label = ("" + (q + 1) + "/" + targets.length + "　" + it.name);
         pbStep(label);
 
-        var L = byId(it.id);
-        if (!L) { R.failed.push(it.path + "：找不到图层（id=" + it.id + "）"); plog("✗ " + it.name + "：找不到"); continue; }
-        if (!selectById(it.id)) { R.failed.push(it.path + "：选不中"); plog("✗ " + it.name + "：选不中"); continue; }
+        var L = selectLayerById(it.id);
+        if (!L) { R.failed.push(it.path + "：无法定位图层（id=" + it.id + "）"); plog("✗ " + it.name + "：无法定位"); continue; }
 
         var kindBefore = kindLabel(L);          /* 先记下烤之前的类型 */
         var res = null;
@@ -604,7 +610,7 @@ function doWork() {
         var chk = [];
         if (res && res.warn) chk.push(res.warn);
         if (res && res.countDelta !== 1) chk.push("★ 图层总数变化 " + res.countDelta + "（应该正好少 1：只少了我建的那个空层）");
-        var still = res ? byId(res.id) : null;
+        var still = res ? res.layer : null;
         if (!still) chk.push("★ 合并后的图层找不到");
         else {
             if (it.what === "shape" && isShapeLikeLayer(still)) chk.push("★ 还是形状类（没烤掉）");
@@ -695,7 +701,7 @@ function askDialog(counts) {
     gB.add("button", undefined, "开始", { name: "ok" });
     gB.add("button", undefined, "取消", { name: "cancel" });
 
-    /* ★ 放到副屏靠右（独立工具位置） */
+    /* ★ 在 Photoshop 窗口居中 */
     try { placeWindowOnHostScreen(w, true); } catch (ePW2) {}
     if (w.show() !== 1) return false;
 

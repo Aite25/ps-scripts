@@ -427,11 +427,21 @@
                 'Where-Object { $_.MainWindowHandle -ne 0 }); ' +
                 'if ($hosts.Count -eq 1) { ' +
                 '$area = [System.Windows.Forms.Screen]::FromHandle($hosts[0].MainWindowHandle).WorkingArea; ' +
-                'Write-Output ("{0},{1},{2},{3}" -f $area.Left,$area.Top,$area.Width,$area.Height) }';
+                '$values = @($area.Left,$area.Top,$area.Width,$area.Height); ' +
+                'try { Add-Type -Name HostWindow -Namespace PSJSX -MemberDefinition \'[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr hwnd, out System.Drawing.Rectangle bounds);\' -ReferencedAssemblies System.Drawing; ' +
+                '$r = New-Object System.Drawing.Rectangle; ' +
+                'if ([PSJSX.HostWindow]::GetWindowRect($hosts[0].MainWindowHandle,[ref]$r)) { ' +
+                '$values += @($r.X,$r.Y,($r.Width-$r.X),($r.Height-$r.Y)) } } catch {} ' +
+                'Write-Output ($values -join ",") }';
             shell.execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
                 { windowsHide: true, timeout: 2500 }, function (error, stdout) {
-                    var rect = !error && /^(-?\d+),(-?\d+),(\d+),(\d+)$/.exec(stdout.trim());
-                    run(rect ? { l: +rect[1], t: +rect[2], w: +rect[3], h: +rect[4] } : null);
+                    var values = error ? [] : stdout.trim().split(',').map(Number);
+                    var screen = values.length >= 4 ? { l: values[0], t: values[1], w: values[2], h: values[3] } : null;
+                    if (screen && values.length === 8 && values[6] > 0 && values[7] > 0) {
+                        screen.cx = values[4] + values[6] / 2;
+                        screen.cy = values[5] + values[7] / 2;
+                    }
+                    run(screen);
                 });
         }
 
