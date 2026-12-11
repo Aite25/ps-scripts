@@ -6,6 +6,7 @@
  * -------------------------------------------------------------------------- */
 (function () {
 #include "_共享 对比层.jsxinc"
+#include "_共享 混合颜色带.jsxinc"
 
 /* ==========================================================================
  * ps 烘焙所有智能对象.jsx   （v2：进度条 / 无长弹窗 / 支持剪贴蒙版图层）
@@ -965,10 +966,12 @@ function bakeOneSmartObject(meta, idx, total) {
         // ---- 方式二：原地栅格化（不建空层、不改位置结构）----
         if (method === "rasterize") {
             selectLayerById(meta.id);
-            var okR = false;
-            try { layer.rasterize(RasterizeType.PLACED); okR = true; } catch (eR1) {}
-            if (!okR) { try { layer.rasterize(RasterizeType.ENTIRELAYER); okR = true; } catch (eR2) {} }
-            if (!okR) throw new Error("原地栅格化失败（PLACED / ENTIRELAYER 都不行）");
+            PSBR_preserve(DOC, meta.id, function () {
+                var okR = false;
+                try { layer.rasterize(RasterizeType.PLACED); okR = true; } catch (eR1) {}
+                if (!okR) { try { layer.rasterize(RasterizeType.ENTIRELAYER); okR = true; } catch (eR2) {} }
+                if (!okR) throw new Error("原地栅格化失败（PLACED / ENTIRELAYER 都不行）");
+            });
             // 校验：还是同一个图层（id 不变）、总数不变、不再是智能对象
             var still = byId(meta.id);
             if (!still) throw new Error("栅格化后图层 id 变了（不应该）");
@@ -994,7 +997,7 @@ function bakeOneSmartObject(meta, idx, total) {
         // ★★ 关键：建完空层后活动图层是空层，合并前必须重新选中智能对象
         selectLayerById(meta.id);
         var idsBefore2 = layerIdSet();                 // 合并前记下所有图层 id
-        mergeDown();                                   // Mrg2
+        PSBR_preserve(DOC, meta.id, mergeDown);                                   // Mrg2
         // 校验：只允许"我自己建的那个空层"消失，别的图层一个都不许少（合错层会被抓到）
         try {
             var missing = idsLostExcept(idsBefore2, emptyId);

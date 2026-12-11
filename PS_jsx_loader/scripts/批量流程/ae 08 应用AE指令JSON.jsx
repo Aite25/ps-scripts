@@ -25,6 +25,8 @@
 /* ==========================================================================
  * ★ 引擎路径：写死在这里最可靠（引擎换位置只改这一行）
  * ========================================================================== */
+// 尝试还原 Photoshop 灰色「下一图层」混合颜色带。false 可关闭本次处理。
+var RESTORE_BLEND_IF = true;
 var ENGINE_PATH = "C:/Program Files (x86)/Common Files/Adobe/CEP/extensions/PS_jsx_loader/scripts/批量流程/ae_lib 引擎_应用AE指令.jsx";
 var ENGINE_NAME = "ae_lib 引擎_应用AE指令.jsx";
 
@@ -37,13 +39,13 @@ try {
 } catch (eArg) {}
 
 // 优先限定在当前合成及其预合成内；多个候选时交给用户选择。
-function locateJson(project) {
-    if (!project) return "";
-    var visited = {}, hits = {}, count = 0, path = "";
+function locateJobs(project) {
+    if (!project) return [];
+    var visited = {}, hits = {}, files = [];
     function add(file) {
         if (!file || !file.exists) return;
         var k = file.fsName.toLowerCase();
-        if (!hits[k]) { hits[k] = true; count++; path = file.fsName; }
+        if (!hits[k]) { hits[k] = true; files.push(file); }
     }
     function visit(item) {
         if (!item || visited[item.id]) return;
@@ -68,21 +70,71 @@ function locateJson(project) {
                 add(File(f.fsName.replace(/\.ps[db]$/i, "_ae.json")));
         }
     }
-    visit(project.activeItem);
-    if (!count) {
-        for (var i = 1; i <= project.numItems; i++) visit(project.item(i));
-    }
-    return count === 1 ? path : "";
-}
-if (!jsonPath) jsonPath = locateJson(app.project);
-if (!jsonPath) {
-    var jf = File.openDialog("未能唯一定位 JSON，请选择这份 PSD 对应的 _ae.json", "*.json");
-    if (!jf) return;
-    jsonPath = jf.fsName;
+    for (var i = 1; i <= project.numItems; i++) visit(project.item(i));
+    return files;
 }
 
-var jFile = File(jsonPath);
-if (!jFile.exists) { alert("JSON 不存在：\n" + jsonPath); return; }
+function chooseJobs(jobs, comp, layers) {
+    for (var k = 0; k < layers.length; k++) {
+        var layer = layers[k], match = null;
+        for (var j = 0; j < jobs.length; j++) {
+            var scope = jobs[j].scope;
+            if (!scope.legacy && scope.root.id === comp.id && scope.anchor.index === layer.index) {
+                match = jobs[j];
+                break;
+            }
+        }
+        if (match || layer.name === "__AE_结构" || (layer.source && layer.source.name === "__AE_结构")) {
+            if (layers.length !== 1) throw Error("强制重跑时，请只选中一个 __AE_结构 图层。");
+            if (!match) throw Error("选中的结构层无法匹配 JSON，请检查路径。");
+            match.scope.forceReplay = true;
+            return [match];
+        }
+    }
+    var pending = [], i;
+    for (i = 0; i < jobs.length; i++) if (jobs[i].count === 0) pending.push(jobs[i]);
+    if (pending.length <= 1) return pending;
+    var w = new Window("dialog", "AE08 · 选择要处理的 PSD / PSB");
+    w.alignChildren = "fill";
+    w.add("statictext", undefined, "仅处理勾选的主合成。已有完成标记的合成会跳过。");
+    var page = 0, size = 8, rows = [], nav = w.add("group");
+    var prev = nav.add("button", undefined, "上一页"), info = nav.add("statictext", undefined, "000 / 000");
+    var next = nav.add("button", undefined, "下一页");
+    for (i = 0; i < jobs.length; i++) jobs[i].checked = jobs[i].count === 0;
+    for (i = 0; i < Math.min(size, jobs.length); i++) {
+        var box = w.add("checkbox", undefined, "");
+        box.preferredSize.width = 480;
+        box.onClick = function () { jobs[this.jobIndex].checked = this.value; };
+        rows.push(box);
+    }
+    function draw() {
+        for (var r = 0; r < rows.length; r++) {
+            var index = page * size + r, b = rows[r], job = jobs[index];
+            b.visible = !!job;
+            if (!job) continue;
+            b.jobIndex = index;
+            b.text = job.scope.root.name + "  [ID " + job.scope.root.id + "]  ·  " +
+                (job.count ? "已完成，跳过" : "增量处理");
+            b.helpTip = job.file.fsName;
+            b.value = job.checked;
+            b.enabled = job.count === 0;
+        }
+        prev.enabled = page > 0;
+        next.enabled = (page+1)*size < jobs.length;
+        info.text = (page+1) + " / " + Math.ceil(jobs.length/size);
+    }
+    prev.onClick = function () { page--; draw(); };
+    next.onClick = function () { page++; draw(); };
+    var buttons = w.add("group");
+    buttons.alignment = "right";
+    buttons.add("button", undefined, "处理所选", {name:"ok"});
+    buttons.add("button", undefined, "取消", {name:"cancel"});
+    draw();
+    if (w.show() !== 1) return [];
+    var selected = [];
+    for (i = 0; i < pending.length; i++) if (pending[i].checked) selected.push(pending[i]);
+    return selected;
+}
 
 /* ---------------- 2) 找引擎（不用 getFiles） ---------------- */
 function tryFile(p) {
@@ -138,9 +190,39 @@ try {
     var previousJson = $.global.AE_HANDOFF_JSON;
     var previousQuiet = $.global.AE_HANDOFF_QUIET;
     $.global.AE_HANDOFF_QUIET = true;
-    $.global.AE_HANDOFF_JSON = jsonPath;
-    if (typeof AEHandoffRun === "function") AEHandoffRun(true);
-    else alert("引擎里没有找到 AEHandoffRun() 入口。");
+    var comp = app.project.activeItem;
+    var layers = comp instanceof CompItem ? comp.selectedLayers : [];
+    var files = jsonPath ? [File(jsonPath)] : locateJobs(app.project);
+    if (!files.length) {
+        var picked = File.openDialog("选择 PSD / PSB 对应的 _ae.json", "*.json");
+        if (!picked) return;
+        files.push(picked);
+    }
+    var jobs = [], owners = {};
+    for (var i = 0; i < files.length; i++) {
+        var file = files[i], data = AE_ReadJson(file);
+        var scopes = AE_bindJson(file, data, true);
+        for (var j = 0; j < scopes.length; j++) {
+            var scope = scopes[j], id = scope.root.id;
+            if (owners[id]) throw Error("主合成匹配到多个结构层或 JSON，请检查：" + scope.root.name);
+            owners[id] = true;
+            jobs.push({file:file, scope:scope, count:AE_completionCount(scope), how:"工程主合成 " + scope.root.name});
+        }
+    }
+    if (!jobs.length) throw Error("没有找到与 JSON 对应的 __AE_结构 主合成。");
+    var selected = chooseJobs(jobs, comp, layers);
+    for (var a = 0; a < selected.length; a++) {
+        for (var b = 0; b < jobs.length; b++) {
+            if (selected[a] === jobs[b]) continue;
+            var seen = selected[a].scope.seen, other = jobs[b].scope.seen;
+            for (var key in seen) if (other[key])
+                throw Error("两个主合成共用预合成，无法独立处理：" + selected[a].scope.root.name + " / " + jobs[b].scope.root.name);
+        }
+    }
+    if (selected.length) {
+        for (var n=0;n<selected.length;n++) selected[n].scope.restoreBlendIf = RESTORE_BLEND_IF;
+        AEHandoffRun(true, selected);
+    }
 } catch (eRun) {
     alert("执行失败：\n" + String(eRun));
 } finally {

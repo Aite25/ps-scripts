@@ -25,12 +25,104 @@
 
 (function () {
 #include "_共享 对比层.jsxinc"
+#include "_共享 混合颜色带.jsxinc"
 
 /* ==========================================================================
  * 一、JSON 序列化（ExtendScript 是 ES3，没有内置 JSON 对象）
  * ========================================================================== */
 
 /* 文档色彩模式 -> RGB / CMYK / GRAY 这样的短名 */
+// Retain sibling order for duplicate PSD layer names. Export lower layers first.
+function collectBlendIf(doc) {
+    var rows = [];
+    PSBR_ranges(doc, -1);
+    var any = false;
+    for (var id in PSBR_byId) { any = true; break; }
+    if (!any) return rows;
+    function visit(container, path) {
+        var layers = container.layers, counts = {}, entries = [];
+        for (var i = 0; i < layers.length; i++) {
+            var l = layers[i], name = l.name, key = "#" + name;
+            if (/^__(AE_|对比)/.test(name)) continue;
+            counts[key] = (counts[key] || 0) + 1;
+            entries.push({layer:l, part:{name:name, ordinal:counts[key]}});
+        }
+        for (var j = entries.length-1; j >= 0; j--) {
+            var e = entries[j], next = path.concat([e.part]), layer = e.layer;
+            if (!layer.visible) continue;
+            e.part.total = counts["#" + e.part.name];
+            if (layer.typename === "LayerSet") visit(layer, next);
+            var ranges = PSBR_byId[layer.id];
+            if (ranges) rows.push({id:layer.id, path:next, ranges:ranges});
+        }
+    }
+    visit(doc, []);
+    return rows;
+}
+// Measure the Blend If opacity directly in Photoshop: white over the backdrop
+// minus black over the same backdrop equals the coverage, including split ramps.
+function writeStaticBlendIf(doc, rows, jsonFile) {
+    var copy=null, folder=Folder(jsonFile.fsName.replace(/\.json$/i,"")+"_BlendIf");
+    try {
+        for(var i=0;i<rows.length;i++){
+            var rec=rows[i], gray=null, supported=true;
+            for(var k=0;k<rec.ranges.length;k++){
+                var r=rec.ranges[k];
+                if(!PSBR_hasCustomRange([r])) continue;
+                if(r.channel!=="gray" || r.srcBlackMin || r.srcBlackMax ||
+                    r.srcWhiteMin!==255 || r.srcWhiteMax!==255) supported=false;
+                gray=r;
+            }
+            if(!supported || !gray) continue;
+            if(!folder.exists && !folder.create()) throw Error("无法创建颜色带目录");
+            if(!copy) copy=doc.duplicate();
+            var history=copy.activeHistoryState,container=copy, stamp=null;
+            try {
+                // Remove contributions above the target at every level.
+                for(var j=0;j<rec.path.length;j++){
+                    var part=rec.path[j], ordinal=0, target=null;
+                    for(var n=0;n<container.layers.length;n++){
+                        var l=container.layers[n];
+                        if(l.name===part.name && ++ordinal===part.ordinal){target=l;break;}
+                        if(l.visible) l.visible=false;
+                    }
+                    if(!target) throw Error("无法定位颜色带图层："+part.name);
+                    container=target;
+                }
+                target.visible=false;
+                stamp=copy.duplicate("Blend If static matte",true);
+                var black=new SolidColor(), white=new SolidColor();
+                black.rgb.hexValue="000000"; white.rgb.hexValue="FFFFFF";
+                // Fill uncovered pixels with black before measuring the underlying gray.
+                var bottom=stamp.artLayers.add();
+                stamp.selection.selectAll();stamp.selection.fill(black);
+                if(stamp.layers.length>1 && !stamp.layers[stamp.layers.length-1].isBackgroundLayer)
+                    bottom.move(stamp.layers[stamp.layers.length-1],ElementPlacement.PLACEAFTER);
+                else bottom.remove();
+                var ink=stamp.artLayers.add();if(ink.id!==stamp.layers[0].id)ink.move(stamp.layers[0],ElementPlacement.PLACEBEFORE);
+                stamp.activeLayer=ink;stamp.selection.fill(white);
+                PSBR_write(ink.id,[gray],false);
+                var bright=stamp.duplicate("Blend If white",true);
+                try {
+                    app.activeDocument=stamp;stamp.activeLayer=ink;stamp.selection.fill(black);stamp.flatten();
+                    app.activeDocument=bright;
+                    var delta=bright.activeLayer.duplicate(stamp,ElementPlacement.PLACEATBEGINNING);
+                    app.activeDocument=stamp;delta.blendMode=BlendMode.DIFFERENCE;stamp.flatten();
+                } finally {bright.close(SaveOptions.DONOTSAVECHANGES);}
+                app.activeDocument=stamp;
+                var file=File(folder.fsName+"/"+rec.id+"_matte.png");
+                stamp.xmpMetadata.rawData=""; // 遮罩只需要灰度像素，避免复制整份 PSD 的编辑历史。
+                var png=new ExportOptionsSaveForWeb();png.format=SaveDocumentType.PNG;png.PNG8=false;
+                png.transparency=false;png.includeProfile=false;
+                stamp.exportDocument(file,ExportType.SAVEFORWEB,png);
+                rec.staticMatte=file.name;
+            } finally {
+                if(stamp) stamp.close(SaveOptions.DONOTSAVECHANGES);
+                app.activeDocument=copy;copy.activeHistoryState=history;
+            }
+        }
+    } finally {if(copy)copy.close(SaveOptions.DONOTSAVECHANGES);app.activeDocument=doc;}
+}
 function cleanDocMode(m) {
     var s = "" + m;
     var i = s.lastIndexOf(".");
@@ -1266,37 +1358,25 @@ function doWorkInner() {
         }
     }
 
-    /* ==========================================================================
-     * ★★ 镜像文件夹结构（用户要求）★★
-     * --------------------------------------------------------------------------
-     * 顶层建一个文件夹（名字带 __AE 前缀），里面按【原文档的文件夹层级】逐层建同名文件夹，
-     * 一直建到要处理的"名字"那一层；然后把
-     *   · 标记出来的剪贴蒙版图层的【副本】放在最上面
-     *   · 要当遮罩源的【文件夹副本】放在它们【下面】
-     * 整个镜像树【全部关灯】（不影响 PS 内画面）。
-     *
-     * 导入 AE 后这些文件夹都变成合成，AE 端进镜像根合成、按同名层走进去即可。
-     * ========================================================================== */
-    if (scan.clipAboveFolder.length > 0) {
-        try {
-            MIRROR_ROOT = DOC.layerSets.add();
-            /* ★ 名字必须带 __AE 前缀（AE 端按镜像根名找它） */
-            try { MIRROR_ROOT.name = MIRROR_NAME; } catch (eMn) {}
-            /* 放到文档最上方 */
-            moveGroupToTop(DOC, MIRROR_ROOT);
-            /* ★ 关灯（用户要求：镜像树的眼镜要关掉，不影响 PS 内画面）。
-               注意：PS 里给 LayerSet 写 visible=false 有时不生效，
-               所以下面每个新建的子文件夹也都会各自关一次灯。 */
-            try { MIRROR_ROOT.visible = false; } catch (eMv1) {}
-            var __rootVis = true;
-            try { __rootVis = (MIRROR_ROOT.visible !== false); } catch (eRv) {}
-            mirrorCreatedLog.push("镜像根「" + MIRROR_NAME + "」id=" + getId(MIRROR_ROOT) +
-                                  "　眼睛=" + (__rootVis ? "★仍开着" : "已关"));
-            R.notes.push("已建镜像根文件夹「" + MIRROR_NAME + "」（id=" + getId(MIRROR_ROOT) + "）");
-        } catch (eMir) {
-            R.failed.push("★ 建镜像根文件夹失败：" + cleanMsg("" + eMir));
-            MIRROR_ROOT = null;
-        }
+    // 每份导出都创建结构组，供路径文字层和 AE08 完成标记使用。
+    try {
+        MIRROR_ROOT = DOC.layerSets.add();
+        /* ★ 名字必须带 __AE 前缀（AE 端按镜像根名找它） */
+        try { MIRROR_ROOT.name = MIRROR_NAME; } catch (eMn) {}
+        /* 放到文档最上方 */
+        moveGroupToTop(DOC, MIRROR_ROOT);
+        /* ★ 关灯（用户要求：镜像树的眼镜要关掉，不影响 PS 内画面）。
+           注意：PS 里给 LayerSet 写 visible=false 有时不生效，
+           所以下面每个新建的子文件夹也都会各自关一次灯。 */
+        try { MIRROR_ROOT.visible = false; } catch (eMv1) {}
+        var __rootVis = true;
+        try { __rootVis = (MIRROR_ROOT.visible !== false); } catch (eRv) {}
+        mirrorCreatedLog.push("镜像根「" + MIRROR_NAME + "」id=" + getId(MIRROR_ROOT) +
+                              "　眼睛=" + (__rootVis ? "★仍开着" : "已关"));
+        R.notes.push("已建镜像根文件夹「" + MIRROR_NAME + "」（id=" + getId(MIRROR_ROOT) + "）");
+    } catch (eMir) {
+        R.failed.push("★ 建镜像根文件夹失败：" + cleanMsg("" + eMir));
+        MIRROR_ROOT = null;
     }
 
     /* ---- ① 文件夹 -> JSON
@@ -1806,13 +1886,14 @@ try {
                 },
                 artboardColorVersion: 1,
                 artboards: artboardBackgrounds(DOC),
+                blendIfLayers: collectBlendIf(DOC),
                 adjustmentLayers: hueAdjustments,
                 gradientSamples: gradientSamples,
                 ops: res.ops
             };
 
             if (R.failed.length) throw Error(R.failed.join(" / "));
-            var json = jsonObj(out);
+            var json;
             var dest = null, destPath = "(未写出)";
             try {
                 var baseDir = (DOC.path ? DOC.path.fsName : Folder.temp.fsName);
@@ -1830,6 +1911,8 @@ try {
                 } else {
                     dest = File(baseDir + "/" + DOC.name.replace(/\.[^.]+$/, "") + "_ae.json");
                 }
+                writeStaticBlendIf(DOC, out.blendIfLayers, dest);
+                json = jsonObj(out);
                 destPath = dest.fsName;
                 plog("JSON 目标：" + destPath + "（" + json.length + " 字符）");
             } catch (eW) {
@@ -1850,12 +1933,7 @@ try {
              * 放在 __AE_结构（镜像根）里，不干扰任何真实图层的结构。 */
             if (destPath && destPath.charAt(0) !== "(") {
                 try {
-                    /* ★ 放哪儿：优先镜像根（__AE_结构），没有就放文档顶层。
-                       镜像根只在"有剪贴段"时才建，所以不能只依赖它 ——
-                       否则没有剪贴段的 PSD 就没有这个文字层。
-                       ae08 是全工程按层名扫的，放哪儿都能找到。 */
-                    /* ★ 开头已经递归清过所有 __AE_JSON*（不再重复全遍历，省时间） */
-                    var __host = MIRROR_ROOT ? MIRROR_ROOT : DOC;
+                    var __host = MIRROR_ROOT;
                     var __jl = __host.artLayers.add();
                     __jl.name = "__AE_JSON";
                     __jl.kind = LayerKind.TEXT;

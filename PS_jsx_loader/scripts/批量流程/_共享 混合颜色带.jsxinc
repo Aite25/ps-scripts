@@ -1,0 +1,80 @@
+﻿// Photoshop exposes Blend If via document JSON, including split handles for each channel.
+var PSBR_keys = ["srcBlackMin","srcBlackMax","srcWhiteMin","srcWhiteMax",
+                "destBlackMin","destBlackMax","destWhiteMin","desaturate"];
+var PSBR_byId;
+function PSBR_hasCustomRange(ranges) {
+    for (var i = 0; i < ranges.length; i++)
+        for (var j = 0; j < PSBR_keys.length; j++)
+            if (ranges[i][PSBR_keys[j]] !== (j % 4 < 2 ? 0 : 255)) return true;
+    return false;
+}
+function PSBR_ranges(doc, id) {
+    if (!PSBR_byId) {
+        var sid = stringIDToTypeID, ref = new ActionReference();
+        ref.putProperty(sid("property"), sid("json"));
+        ref.putIdentifier(sid("document"), doc.id);
+        var raw = executeActionGet(ref).getString(sid("json"));
+        // Photoshop omits this key when no layer has a Blend If range.
+        if (raw.indexOf('"blendRange"') < 0) {
+            PSBR_byId = {};
+            return;
+        }
+        var tree;
+        if (typeof JSON !== "undefined" && JSON.parse) tree = JSON.parse(raw);
+        else {
+            // Validate JSON tokens before using the ES3 parser.
+            if (!/^[\],:{}\s]*$/.test(raw.replace(/\\(?:["\\\/bfnrt]|u[0-9a-fA-F]{4})/g, "@")
+                .replace(/"[^"\\\n\r]*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?/g, "]")
+                .replace(/(?:^|:|,)(?:\s*\[)+/g, ""))) throw Error("无法读取文档混合颜色带");
+            tree = eval("(" + raw + ")");
+        }
+        var map = {};
+        function visit(layers) {
+            for (var i = 0; i < layers.length; i++) {
+                var l = layers[i], ranges = l.blendOptions && l.blendOptions.blendRange;
+                if (ranges && PSBR_hasCustomRange(ranges)) map[l.id] = ranges;
+                if (l.layers) visit(l.layers);
+            }
+        }
+        visit(tree.layers);
+        PSBR_byId = map;
+    }
+    return PSBR_byId[id];
+}
+
+function PSBR_write(id, ranges, neutral) {
+    var sid = stringIDToTypeID, list = new ActionList();
+    for (var i = 0; i < ranges.length; i++) {
+        var range = ranges[i], d = new ActionDescriptor(), ch = new ActionReference();
+        ch.putEnumerated(sid("channel"), sid("channel"), sid(range.channel));
+        d.putReference(sid("channel"), ch);
+        for (var j = 0; j < PSBR_keys.length; j++) {
+            var value = range[PSBR_keys[j]];
+            if (typeof value !== "number") throw Error("无法识别混合颜色带参数 " + PSBR_keys[j]);
+            d.putInteger(sid(PSBR_keys[j]), neutral ? (j % 4 < 2 ? 0 : 255) : value);
+        }
+        list.putObject(sid("blendRange"), d);
+    }
+    var target = new ActionReference(), layer = new ActionDescriptor(), set = new ActionDescriptor();
+    target.putIdentifier(sid("layer"), id);
+    set.putReference(sid("null"), target);
+    layer.putList(sid("blendRange"), list);
+    set.putObject(sid("to"), sid("layer"), layer);
+    executeAction(sid("set"), set, DialogModes.NO);
+}
+
+// Set Blend If on the live result, so underlying pixels remain an input after baking.
+function PSBR_preserve(doc, id, action) {
+    var ranges = PSBR_ranges(doc, id);
+    if (!ranges) return action();
+    PSBR_write(id, ranges, true);
+    var target = id;
+    try {
+        var result = action();
+        target = doc.activeLayer.id;
+        return result;
+    } finally {
+        PSBR_write(target, ranges, false);
+        PSBR_byId[target] = ranges;
+    }
+}

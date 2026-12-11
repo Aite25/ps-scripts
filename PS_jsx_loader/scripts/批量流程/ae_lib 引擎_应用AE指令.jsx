@@ -1,4 +1,183 @@
-﻿// ===========================================================================
+﻿// Delete only detached helper comps. Imported references can be reused on replay.
+function AE_releaseBlendIfComp(c) {
+    if (!(c instanceof CompItem) || c.comment!=="AE08 Blend If backdrop" || c.usedIn.length) return;
+    var children=[], seen={};
+    for(var i=1;i<=c.numLayers;i++) {
+        var src=c.layer(i).source;
+        if(src instanceof CompItem && src.comment==="AE08 Blend If backdrop" && !seen[src.id]) {
+            children.push(src);seen[src.id]=true;
+        }
+    }
+    c.remove();
+    for(var j=0;j<children.length;j++) if(isValid(children[j])) AE_releaseBlendIfComp(children[j]);
+}
+function AE_staticBlendIf(jsonFile,name) {
+    var f=File(jsonFile.fsName.replace(/\.json$/i,"")+"_BlendIf/"+name);
+    if(!f.exists) throw Error("找不到静态颜色带遮罩："+f.fsName);
+    for(var i=1;i<=app.project.numItems;i++){
+        var it=app.project.item(i);
+        if(it instanceof FootageItem && it.file && it.file.fsName===f.fsName){it.mainSource.reload();return it;}
+    }
+    return app.project.importFile(new ImportOptions(f));
+}
+// AE ignores a matte's own track matte when sampling it directly. Render the
+// two coverages over black inside a precomp before sampling its luminance.
+function AE_combineMattes(comp, color, upstream, type, tag, made, added) {
+    var idx=color.index, srcIdx=upstream.index;
+    var inner=comp.duplicate();made.push(inner);inner.comment="AE08 Blend If backdrop";
+    inner.name="__AE_双遮罩_"+tag.split(" ").pop();
+    var mask=inner.layer(idx),src=inner.layer(srcIdx);
+    var keep={}, keepContext=false;
+    function externalRefs(group){
+        for(var k=1;k<=group.numProperties;k++){
+            var prop=group.property(k);
+            if(prop.propertyType!==PropertyType.PROPERTY){if(externalRefs(prop))return true;}
+            else if((prop.canSetExpression && prop.expressionEnabled) ||
+                prop.propertyValueType===PropertyValueType.LAYER_INDEX && prop.value) return true;
+        }
+        return false;
+    }
+    function retain(l){
+        if(!l || keep[l.id])return;
+        keep[l.id]=true;
+        if(l.threeDLayer || externalRefs(l))keepContext=true;
+        retain(l.parent);retain(l.trackMatteLayer);
+    }
+    retain(mask);retain(src);
+    for(var i=inner.numLayers;i>=1;i--){
+        var l=inner.layer(i);l.locked=false;
+        if(!keepContext && !keep[l.id]){l.remove();continue;}
+        if(l.solo)l.solo=false;
+        l.enabled=false;if(l.hasAudio && l.audioEnabled)l.audioEnabled=false;
+    }
+    mask.enabled=true;mask.setTrackMatte(src,type);src.enabled=false;
+    var black=inner.layers.addSolid([0,0,0],"遮罩黑底",comp.width,comp.height,comp.pixelAspect,comp.duration);
+    black.moveToEnd();
+    var out=comp.layers.add(inner);added.push(out);out.moveBefore(color);out.comment=tag;
+    var link=out.property("ADBE Effect Parade").addProperty("ADBE Layer Control");
+    link.name="AE08 原遮罩 "+Number(type);link.property(1).setValue(upstream.index);
+    out.enabled=false;return out;
+}
+function AE_readOriginalMatte(comp, carrier) {
+    var fx=carrier.property("ADBE Effect Parade");
+    for(var i=1;fx && i<=fx.numProperties;i++){
+        var m=/^AE08 原遮罩 (\d+)$/.exec(fx.property(i).name);
+        if(m){var idx=fx.property(i).property(1).value;
+            if(!idx)throw Error("原轨道遮罩引用失效");
+            var types=[TrackMatteType.ALPHA,TrackMatteType.ALPHA_INVERTED,TrackMatteType.LUMA,TrackMatteType.LUMA_INVERTED];
+            for(var j=0;j<types.length;j++)if(Number(types[j])===Number(m[1]))return {layer:comp.layer(idx),type:types[j]};
+        }
+    }
+    return null;
+}
+function AE_restoreBlendIf(scope, rows, report, jsonFile) {
+    if (!scope || scope.restoreBlendIf === false || !rows) return true;
+    var ok = true;
+    for (var i = 0; i < rows.length; i++) {
+        var rec = rows[i], comp = scope.root, layer = null, matte = null;
+        var created=[], added=[], previous=[], oldType, upstream=null, upstreamType, upstreamEnabled, owned=false;
+        var old = null, oldEnabled = false, tag = "AE08 Blend If " + rec.id;
+        try {
+            var parents=[];
+            for (var j = 0; j < rec.path.length; j++) {
+                var part = rec.path[j], hits = [];
+                for (var n = 1; n <= comp.numLayers; n++)
+                    if (comp.layer(n).name === part.name) hits.push(comp.layer(n));
+                if (hits.length !== part.total) throw Error("同名层数量不匹配：" + part.name);
+                layer = hits[part.ordinal-1];
+                if (!layer.enabled) break;
+                if (j+1 < rec.path.length) {
+                    if (!(layer.source instanceof CompItem)) throw Error("找不到子合成：" + part.name);
+                    parents.push(layer);comp = layer.source;
+                }
+            }
+            if (layer && !layer.enabled) continue;
+            var gray = null;
+            for (var k = 0; k < rec.ranges.length; k++) {
+                var r = rec.ranges[k];
+                if (r.srcBlackMin || r.srcBlackMax || r.srcWhiteMin !== 255 || r.srcWhiteMax !== 255)
+                    throw Error("暂不支持本图层滑块");
+                if (r.destBlackMin || r.destBlackMax || r.destWhiteMin !== 255 || r.desaturate !== 255) {
+                    if (r.channel !== "gray") throw Error("暂不支持独立颜色通道");
+                    gray = r;
+                }
+            }
+            if (!gray) continue;
+            old = layer.trackMatteLayer;
+            owned = old && old.comment === tag;
+            if (old) {
+                oldType=layer.trackMatteType;
+                oldEnabled=old.enabled;
+                if (!owned) {upstream=old;upstreamType=oldType;}
+                else if (old.trackMatteLayer) {upstream=old.trackMatteLayer;upstreamType=old.trackMatteType;}
+            }
+            if (!rec.staticMatte) throw Error("缺少静态颜色带遮罩，请用新版 PS07 重新导出 JSON 和遮罩素材");
+            var step="混合颜色带（静态）";
+            if (owned && AE_skipFinishedStep(layer,step)) continue;
+            {
+                // Earlier track-matte steps can reconnect the original matte on replay.
+                for(var oi=1;oi<=comp.numLayers;oi++){
+                    var ol=comp.layer(oi);
+                    if(ol!==old && (ol.comment===tag || ol.comment===tag+" component" || ol.comment===tag+" threshold")) {
+                        previous.push(ol);
+                        if (owned && ol.comment===tag+" threshold" && ol.trackMatteLayer) {
+                            upstream=ol.trackMatteLayer;upstreamType=ol.trackMatteType;
+                        }
+                    }
+                }
+            }
+            if(owned){
+                var saved=AE_readOriginalMatte(comp,old);
+                for(var si=0;!saved && si<previous.length;si++)saved=AE_readOriginalMatte(comp,previous[si]);
+                if(saved){upstream=saved.layer;upstreamType=saved.type;}
+            }
+            if (upstream) upstreamEnabled=upstream.enabled;
+            var still=AE_staticBlendIf(jsonFile,rec.staticMatte);
+            var center=[still.width/2,still.height/2];
+            for(var pi=0;pi<parents.length;pi++) center=parents[pi].compPointToSource(center);
+            matte=comp.layers.add(still);
+            matte.property("ADBE Transform Group").property("ADBE Position").setValue(center);
+            matte.moveBefore(layer);matte.comment=tag;matte.name="__AE_静态颜色带_"+rec.id;
+            layer.setTrackMatte(matte,TrackMatteType.LUMA);
+            matte.enabled=false;
+            if(upstream){
+                var dual=AE_combineMattes(comp,matte,upstream,upstreamType,tag,created,added);
+                layer.setTrackMatte(dual,TrackMatteType.LUMA);
+                dual.enabled=false;matte.remove();matte=dual;added.pop();
+                upstream.enabled=upstreamEnabled;
+            }
+            AE_finishStep(layer,step);
+            for(var oi=0;oi<previous.length;oi++){
+                var detached=previous[oi].source;previous[oi].remove();AE_releaseBlendIfComp(detached);
+            }
+            if (owned) {
+                var previousSource=old.source;
+                old.remove();
+                AE_releaseBlendIfComp(previousSource);
+            }
+            if(upstream) report.push("  保留原轨道遮罩："+upstream.name+" → "+matte.name+" → "+layer.name);
+            report.push("  ✔ 还原混合颜色带："+comp.name+" / "+layer.name);
+        } catch (err) {
+            for(var ai=added.length-1;ai>=0;ai--)added[ai].remove();
+            if (old && layer && layer.trackMatteLayer!==old) {
+                layer.setTrackMatte(old,oldType);old.enabled=oldEnabled;
+            }
+            if (matte) {
+                if (layer && layer.trackMatteLayer === matte) {
+                    if (old) {layer.setTrackMatte(old,oldType);old.enabled=oldEnabled;}
+                    else layer.removeTrackMatte();
+                }
+                matte.remove();
+            }
+            if(upstream) upstream.enabled=upstreamEnabled;
+            for(var ci=created.length-1;ci>=0;ci--)if(created[ci].usedIn.length===0)created[ci].remove();
+            ok=false;report.push("  混合颜色带未还原："+rec.path[rec.path.length-1].name+" · "+String(err)+" (line "+err.line+")");
+        }
+    }
+    return ok;
+}
+
+// ===========================================================================
 // AE 共用引擎：读 ps 07 生成的 JSON，对 AE 工程做操作
 // ===========================================================================
 // 【这不是给人直接双击跑的入口】它被 批量流程\ae 08 应用AE指令JSON.jsx 用
@@ -244,20 +423,27 @@ function AE_findAllJsonInProject(report) {
 
 var AE_jobScope = null;
 var AE_doneLabel = "AE08 已处理";
-function AE_completionCount(prop) {
-    var count = 0;
-    for (var i = 1; i <= prop.numKeys; i++) {
-        var params = prop.keyValue(i).getParameters();
-        if (params["AE08.completed"] === "1") count++;
+// The structure layer is reserved for import status. AE can also display
+// source composition markers on its layer; count coincident copies only once.
+function AE_completionCount(scope) {
+    var layerMarks = scope.marker;
+    var count = layerMarks.numKeys;
+    if (count >= 2 || scope.legacy) return count;
+    var source = scope.anchor.source;
+    var compMarks = source instanceof CompItem ? source.markerProperty : null;
+    if (!compMarks) return count;
+    if (compMarks.numKeys >= 2 || !count) return Math.max(count, compMarks.numKeys);
+    if (compMarks.numKeys === 1) {
+        var projected = scope.anchor.startTime + compMarks.keyTime(1) * scope.anchor.stretch / 100;
+        if (Math.abs(projected - layerMarks.keyTime(1)) > 0.00001) count++;
     }
     return count;
 }
 function AE_markDone(scope, file) {
-    var prop = scope.marker, value = new MarkerValue(AE_doneLabel);
+    if (AE_completionCount(scope)) return;
+    var value = new MarkerValue(AE_doneLabel);
     value.setParameters({"AE08.completed":"1", "JSON":file.fsName});
-    var t = scope.anchor.inPoint, step = scope.root.frameDuration;
-    while (prop.numKeys && Math.abs(prop.keyTime(prop.nearestKeyIndex(t)) - t) < 0.00001) t += step;
-    prop.setValueAtTime(t, value);
+    scope.marker.setValueAtTime(scope.anchor.inPoint, value);
 }
 // Store individual operations separately so a mask cannot suppress an unfinished style.
 function AE_hasStep(layer, step) {
@@ -277,9 +463,9 @@ function AE_finishStep(layer, step) {
     while (prop.numKeys && Math.abs(prop.keyTime(prop.nearestKeyIndex(t))-t)<0.00001) t += frame;
     prop.setValueAtTime(t,value);
 }
-function AE_bindJson(file, data) {
+function AE_bindJson(file, data, allMatches) {
     var target = file.fsName.toLowerCase(), matches = [];
-    function inspect(root, anchor) {
+    function inspect(root, anchor, legacy) {
         var seen = {}, comps = [], textHit = false, fileHit = false;
         function walk(comp) {
             if (seen[comp.id]) return;
@@ -291,24 +477,36 @@ function AE_bindJson(file, data) {
                     var txt = AE_textOf(l).replace(/^\s+|\s+$/g, "");
                     if (txt && File(txt).fsName.toLowerCase() === target) textHit = true;
                 }
-                if (source instanceof CompItem) walk(source);
+                if (source instanceof CompItem && source.comment !== "AE08 Blend If backdrop") walk(source);
                 else if (source instanceof FootageItem && source.file &&
                     source.file.fsName.replace(/\.ps[db]$/i, "_ae.json").toLowerCase() === target) fileHit = true;
             }
         }
         walk(root);
-        if (textHit || fileHit) matches.push({root:root, anchor:anchor, marker:anchor.property("ADBE Marker"),
+        if (textHit || fileHit) matches.push({root:root, anchor:anchor, legacy:!!legacy, marker:anchor.property("ADBE Marker"),
             comps:{numItems:comps.length, item:function(i){return comps[i-1];}}, seen:seen});
     }
     for (var i = 1; i <= app.project.numItems; i++) {
         var c = app.project.item(i);
-        if (!(c instanceof CompItem)) continue;
+        if (!(c instanceof CompItem) || c.comment === "AE08 Blend If backdrop") continue;
+        var hasMirror = false, oldPathLayers = [];
         for (var j = 1; j <= c.numLayers; j++) {
             var l = c.layer(j);
             if (l.source instanceof CompItem && (l.source.name === (data.mirrorRootName || "__AE_结构") ||
-                l.name === (data.mirrorRootName || "__AE_结构"))) inspect(c,l);
+                l.name === (data.mirrorRootName || "__AE_结构"))) {
+                hasMirror = true;
+                inspect(c, l, false);
+            } else if (data.mirrorCreated === false && l.name === "__AE_JSON") {
+                var path = AE_textOf(l).replace(/^\s+|\s+$/g, "");
+                if (path ? File(path).fsName.toLowerCase() === target :
+                    l.source instanceof FootageItem && l.source.file &&
+                    l.source.file.fsName.replace(/\.ps[db]$/i, "_ae.json").toLowerCase() === target)
+                    oldPathLayers.push(l);
+            }
         }
+        if (!hasMirror) for (var n = 0; n < oldPathLayers.length; n++) inspect(c, oldPathLayers[n], true);
     }
+    if (allMatches) return matches;
     if (matches.length === 1) return matches[0];
     var selected = [];
     for (var m = 0; m < matches.length; m++) if (app.project.activeItem &&
@@ -316,7 +514,7 @@ function AE_bindJson(file, data) {
     if (selected.length === 1) return selected[0];
     throw Error("无法唯一匹配 JSON 对应的 __AE_结构 图层，请打开对应 PSD 的主合成。");
 }
-function AEHandoffRun(protectRepeat) {
+function AEHandoffRun(protectRepeat, selectedJobs) {
     var quiet = false;
     try { quiet = !!$.global.AE_HANDOFF_QUIET; } catch (e0) {}
 
@@ -325,7 +523,9 @@ function AEHandoffRun(protectRepeat) {
 
     /* ---- 收集要跑的 JSON ---- */
     var jobs = [];
-    if (explicit) {
+    if (selectedJobs) {
+        jobs = selectedJobs;
+    } else if (explicit) {
         jobs.push({ file: File(explicit), how: "外部指定" });
     } else {
         var found = [];
@@ -386,10 +586,10 @@ function AEHandoffRun(protectRepeat) {
 
         try { AE_rptWrite("JSON 读取成功，开始应用。"); AE_rptWrite(""); } catch (eW1) {}
         try {
-            AE_jobScope = protectRepeat ? AE_bindJson(f, data) : null;
-            if (AE_jobScope && AE_completionCount(AE_jobScope.marker) >= 2) {
+            AE_jobScope = protectRepeat ? (real[m].scope || AE_bindJson(f, data)) : null;
+            if (AE_jobScope && !AE_jobScope.forceReplay && AE_completionCount(AE_jobScope) > 0) {
                 skippedJobs.push(f);
-                AE_rptWrite("已跳过：__AE_结构 上已有两个 AE08 完成标记。");
+                AE_rptWrite("已跳过：__AE_结构 上已有 AE08 完成标记。");
             } else {
                 if (AE_Apply(data, f) === false) throw Error("部分指令未完成，请检查处理报告。");
                 okJobs.push({ file: f });
@@ -414,7 +614,7 @@ function AEHandoffRun(protectRepeat) {
     if (!quiet) {
         var msg = "ae 08 完成：" + okJobs.length + " 份成功" +
                   (failJobs.length ? ("，" + failJobs.length + " 份失败") : "") + "。\n";
-        if (skippedJobs.length) msg += "已有标记，跳过 " + skippedJobs.length + " 份。删除 __AE_结构 图层上的「AE08 已处理」标记可重跑。\n";
+        if (skippedJobs.length) msg += "已有标记，跳过 " + skippedJobs.length + " 份。单选 __AE_结构 图层可强制重跑。\n";
         for (var o1 = 0; o1 < okJobs.length; o1++) msg += "\n✔ " + AE_baseNameOf(okJobs[o1].file.fsName);
         for (var o2 = 0; o2 < failJobs.length; o2++) {
             msg += "\n✘ " + AE_baseNameOf(failJobs[o2].file.fsName) + "\n   " + failJobs[o2].why;
@@ -446,7 +646,7 @@ function AE_N(v, d) { try { var n = Number(v); return isNaN(n) ? d : n; } catch 
    在根级根本找不到，永远返回 null（引擎报"找不到镜像根（可能没导入）"）。
    现在递归进 FolderItem 里找；优先返回【合成】，其次别的类型。 */
 function AE_findItemByName(name, inFolder) {
-    if (AE_jobScope && name === AE_jobScope.anchor.source.name) return AE_jobScope.anchor.source;
+    if (AE_jobScope && !AE_jobScope.legacy && name === AE_jobScope.anchor.source.name) return AE_jobScope.anchor.source;
     var root = inFolder || (AE_jobScope ? AE_jobScope.comps : app.project.rootFolder);
     var anyHit = null;
     var res = null;
@@ -715,12 +915,15 @@ function AE_resolveFolderLayer(op, report, nm, instanceIdx) {
         chain = parts;
     }
     report.push("  容器链：" + (chain.length ? chain.join(" → ") : "(空)"));
-    if (!chain.length) {
-        report.push("  · 容器链为空（文件夹在文档根，或 JSON 是旧版），跳过");
-        return { comp: null, layer: null };
+    var r;
+    if (!chain.length && AE_jobScope && (path === nm || op.containerChain instanceof Array)) {
+        r = {comp:AE_jobScope.root, logs:["文件夹位于当前 PSD 主合成。"]};
+    } else if (!chain.length) {
+        report.push("  · 缺少可绑定的根合成，跳过");
+        return { comp:null, layer:null };
+    } else {
+        r = AE_resolveCompByChain(chain, report, nm);
     }
-    report.push("  （正在回溯搜索目标合成，最多访问 4000 个节点）…");
-    var r = AE_resolveCompByChain(chain, report, nm);
     report.push("  （搜索返回）");
     for (var i = 0; i < r.logs.length; i++) report.push("    " + r.logs[i]);
     if (!r.comp) { report.push("  ★ 定位目标合成失败"); return { comp: null, layer: null }; }
@@ -764,7 +967,7 @@ function AE_handleFolderStyles(op, report) {
     /* ★ 不在这里直接应用 —— 排进队列，等所有图层操作做完再统一加
        （AE 图层样式走异步工作队列，早加容易在关工程时崩） */
     AE_queueStyleTask(nm, op.layerEffects, "文件夹「" + nm + "」（无蒙版）", report,
-                      (AE_has(op, "containerChain") ? op.containerChain : null));
+                      (AE_has(op, "containerChain") ? op.containerChain : null), fl);
     return { ok: true, skip: false };
 }
 
@@ -1058,7 +1261,7 @@ function AE_ReadJson(f) {
    关掉那一层（enabled=false）就等于"关掉这个合成的眼睛"。 */
 function AE_hideCopiesBox(boxName, report) {
     if (AE_jobScope) {
-        if (AE_completionCount(AE_jobScope.marker)) return true;
+        if (!AE_jobScope.forceReplay && AE_completionCount(AE_jobScope)) return true;
         AE_jobScope.anchor.enabled = false;
         return AE_jobScope.anchor.enabled === false;
     }
@@ -2277,11 +2480,11 @@ var AE_STYLE_TASKS = [];
 /* ★ 本次运行里"PS 里眼睛关着、按需求跳过"的效果总数（队列开始时清零） */
 var AE_FX_EYE_OFF = 0;
 
-function AE_queueStyleTask(name, effects, label, report, chain) {
+function AE_queueStyleTask(name, effects, label, report, chain, resolved) {
     if (!effects) return;
     /* ★ chain 一定要带上：2026-11-30 的事故就是排队时丢了 containerChain，
        导致「装饰-光点」按名字撞到了同名但没样式的那个层上。 */
-    AE_STYLE_TASKS.push({ name: name, effects: effects, label: label, chain: chain || null });
+    AE_STYLE_TASKS.push({ name: name, effects: effects, label: label, resolved:resolved, chain: chain || null });
     report.push("  （图层样式已排入队列，稍后统一应用：" + label + "）");
 }
 
@@ -2306,7 +2509,7 @@ function AE_flushStyleTasks(report) {
         report.push("【样式 " + (i + 1) + "/" + n + "】" + t.label);
         try {
             if (AE_restoreLayerEffects({ layerEffects: t.effects, folder: { name: t.name },
-                                         containerChain: t.chain }, report)) ok++;
+                                         containerChain: t.chain, resolved:t.resolved }, report)) ok++;
         } catch (e) {
             report.push("  ⚠ 这一项出错：" + String(e));
         }
@@ -2425,8 +2628,9 @@ function AE_restoreLayerEffects(op, report) {
     /* ★ 先按 JSON 里记的 containerChain 精确找（避免同名文件夹串台），
        失败再退回"全工程按名字搜索"。 */
     var chain = AE_has(op, "containerChain") ? op.containerChain : null;
-    var hit = null;
-    if (chain && chain.length > 0) {
+    var hit = op.resolved || null;
+    if (hit) hit.how = "已定位的文件夹层";
+    if (!hit && chain && chain.length > 0) {
         report.push("    正在按 containerChain 精确定位（" + chain.join(" → ") + " → " + nm + "）…");
         hit = AE_findFxTargetByChain(chain, nm);
         if (hit) report.push("      ✔ 精确命中");
@@ -2958,7 +3162,7 @@ function AE_restoreMultiGradients(node,comp,report,seen,samples) {
         var layer=AE_findLayerInComp(comp,r.name);
         if(r.children && layer && layer.source instanceof CompItem){if(!AE_restoreMultiGradients(r,layer.source,report,seen,samples))complete=false;continue;}
         if(!r.stops)continue;
-        if(layer && AE_hasStep(layer,"渐变映射"))continue;
+        if(layer && AE_skipFinishedStep(layer,"渐变映射"))continue;
         var owner=comp,baseIndex=i+1;
         while(baseIndex<records.length && records[baseIndex].clipped)baseIndex++;
         if(r.clipped && !layer && baseIndex<records.length){
@@ -2976,7 +3180,7 @@ function AE_restoreMultiGradients(node,comp,report,seen,samples) {
         for(var n=1;n<=owner.numLayers;n++)if(owner.layer(n).name===r.name && owner.layer(n).adjustmentLayer)matches.push(owner.layer(n));
         layer=matches[ordinal];
         if(!layer){complete=false;report.push("  ⚠ 未定位渐变调整层："+comp.name+" / "+r.name);continue;}
-        if(AE_hasStep(layer,"渐变映射"))continue;
+        if(AE_skipFinishedStep(layer,"渐变映射"))continue;
         if(samples && r.psId)r.response=samples[String(r.psId)];
         if(!seen[layer.id]){if(AE_setMultiGradient(layer,r,report)===false)complete=false;seen[layer.id]=true;}
     }
@@ -3013,7 +3217,7 @@ function AE_restoreAdjustmentRendering(data,report) {
                 visit(r,layer.source);
             } else if(r.stops && r.stops.length<=3 && layer.adjustmentLayer){
                 var fx=layer.property("ADBE Effect Parade");
-                var ownedGradient=AE_hasStep(layer,"渐变映射");
+                var ownedGradient=AE_skipFinishedStep(layer,"渐变映射");
                 if(ownedGradient && fx) AE_gradientLuminance(fx);
                 if(AE_skipFinishedStep(layer,"渐变映射") || !fx || (fx.numProperties && !ownedGradient))continue;
                 var stops=r.stops,a=stops[0],b=stops[stops.length-1],span=b.at-a.at;
@@ -3161,7 +3365,7 @@ function AE_groupDivideClips(comp, base, clips) {
 }
 
 function AE_Apply(data, f) {
-    if (AE_jobScope) AE_jobScope.fullReplay = AE_jobScope.marker.numKeys === 0;
+    if (AE_jobScope) AE_jobScope.fullReplay = AE_jobScope.forceReplay === true;
     var divideChains=[];
     var report = AE_mkReport();   /* push 的同时即时写进报告文件 */
     var log = [];
@@ -3169,7 +3373,7 @@ function AE_Apply(data, f) {
 
     L2("===== AE 应用 ps 07 指令（v2）=====");
     try { if (AE_RPT.path) L2("★ 本次报告会写到：" + AE_RPT.path); } catch (eP0) {}
-    if (AE_jobScope && AE_jobScope.fullReplay) L2("__AE_结构 无标记：全量执行，复用已有产物。");
+    if (AE_jobScope && AE_jobScope.fullReplay) L2("选中 __AE_结构：全量执行，复用已有产物。");
     L2("JSON：" + (f ? f.fsName : "?"));
     /* ★ 明确报出"读的是哪个 JSON、内容对不对" —— 避免"AE 读了旧 JSON"这类排查困难 */
     try {
@@ -3525,6 +3729,7 @@ function AE_Apply(data, f) {
             try { var wrapped=AE_groupDivideClips(task.comp,task.base,task.clips);AE_finishStep(wrapped,"划分剪贴组");report.push("  ✔ 剪贴合成整体划分："+wrapped.name); }
             catch(err){complete=false;report.push("  ⚠ 划分剪贴合成未完成："+String(err));}
         }
+        if (!AE_restoreBlendIf(AE_jobScope, data.blendIfLayers, report, f)) complete = false;
         if (nFx < AE_STYLE_TASKS.length || !nHide) complete = false;
         if (AE_jobScope && complete) AE_markDone(AE_jobScope, f);
 

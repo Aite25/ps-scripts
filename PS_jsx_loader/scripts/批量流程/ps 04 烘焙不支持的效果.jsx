@@ -17,6 +17,7 @@
 
 (function () {
 #include "_共享 对比层.jsxinc"
+#include "_共享 混合颜色带.jsxinc"
 
 var OPTIONS = {
     askOptions: true,
@@ -199,7 +200,7 @@ function bakeOne(t) {
         // ★ 合并前必须重新选中原图层（隐藏层要先临时显示，否则"合并图层"不可用）
         selectById(t.id);
         if (visBefore === false) { try { L.visible = true; } catch (eVs) {} }
-        mergeDown();
+        PSBR_preserve(DOC, t.id, mergeDown);
 
         var merged = DOC.activeLayer;
         try { if (blendBefore !== null) merged.blendMode = blendBefore; } catch (eB2) {}

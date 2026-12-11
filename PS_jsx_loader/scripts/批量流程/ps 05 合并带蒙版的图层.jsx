@@ -27,6 +27,7 @@
 
 (function () {
 #include "_共享 对比层.jsxinc"
+#include "_共享 混合颜色带.jsxinc"
 
 var OPTIONS = {
     askOptions: true,
@@ -122,15 +123,17 @@ function processOne(meta, idxNo) {
         var maskDesc = descOf(L), enabledKey = sid("userMaskEnabled");
         var enabled = !maskDesc.hasKey(enabledKey) || maskDesc.getBoolean(enabledKey);
         if (L.allLocked) L.allLocked = false;
-        if (isShapeLikeLayer(L)) L.rasterize(RasterizeType.ENTIRELAYER);
-        if (hasLayerMask(L)) {
-            var ref = new ActionReference();
-            ref.putEnumerated(cid("Chnl"), cid("Chnl"), cid("Msk "));
-            var apply = new ActionDescriptor();
-            apply.putReference(cid("null"), ref);
-            apply.putBoolean(cid("Aply"), enabled);
-            executeAction(cid("Dlt "), apply, DialogModes.NO);
-        }
+        PSBR_preserve(DOC, meta.id, function () {
+            if (isShapeLikeLayer(L)) L.rasterize(RasterizeType.ENTIRELAYER);
+            if (hasLayerMask(L)) {
+                var ref = new ActionReference();
+                ref.putEnumerated(cid("Chnl"), cid("Chnl"), cid("Msk "));
+                var apply = new ActionDescriptor();
+                apply.putReference(cid("null"), ref);
+                apply.putBoolean(cid("Aply"), enabled);
+                executeAction(cid("Dlt "), apply, DialogModes.NO);
+            }
+        });
         if (!hasLayerMask(L) && !hasVectorMask(L)) {
             R.ok.push(meta.path);
             plog("  已原位应用蒙版：" + meta.path);
@@ -215,7 +218,9 @@ function processOne(meta, idxNo) {
         }
 
         if (!selectById(meta.id)) throw new Error("合并前重新选中失败");
-        executeAction(cid("Mrg2"), new ActionDescriptor(), DialogModes.NO);
+        PSBR_preserve(DOC, meta.id, function () {
+            executeAction(cid("Mrg2"), new ActionDescriptor(), DialogModes.NO);
+        });
         ok = true;
     } catch (eM) {
         why = cleanMsg("" + eM);
