@@ -971,6 +971,100 @@ function AE_handleFolderStyles(op, report) {
     return { ok: true, skip: false };
 }
 
+// PS 导入时可能已把像素蒙版乘进素材的透明度。换回未套蒙版的源，避免羽化边缘被遮两次。
+function AE_applyLayerMask(op, report) {
+    var root = AE_findRootComp(), comp = root, parents = [], target = null;
+    var mirror = AE_jobScope ? AE_jobScope.anchor : root.layer("__AE_结构");
+    var raw = mirror && mirror.source instanceof CompItem ? mirror.source.layer(op.sourceName) : null;
+    if (!raw || !raw.source) throw Error("缺少未套蒙版的素材：" + op.sourceName);
+    for (var i = 0; i < op.path.length; i++) {
+        var part = op.path[i], ordinal = 0;
+        target = null;
+        for (var n = 1; n <= comp.numLayers; n++) {
+            var candidate = comp.layer(n);
+            if (candidate.name === part.name && ++ordinal === part.ordinal) {
+                target = candidate;
+                break;
+            }
+        }
+        if (!target) throw Error("找不到目标层：" + comp.name + " / " + part.name);
+        if (i + 1 < op.path.length) {
+            if (!(target.source instanceof CompItem)) throw Error("找不到子合成：" + part.name);
+            parents.push(target);
+            comp = target.source;
+        }
+    }
+    var matte = comp.layer(op.maskName);
+    if (!matte || !target || matte === target) throw Error("缺少同级蒙版：" + op.maskName);
+    var step = "图层亮度遮罩", tag = "AE08 Layer Mask " + op.id;
+    if (AE_skipFinishedStep(target, step)) return;
+    var original = target.source, oldName = target.name, pos = target.transform.position;
+    var oldPosition = pos.value, old = target.trackMatteLayer, oldType = target.trackMatteType;
+    var wasEnabled = old && old.enabled, created = [], added = [], carrier = matte;
+    var replace = original && original.id !== raw.source.id;
+    var oldLock = target.locked, maskLock = matte.locked;
+    try {
+        target.locked = false;
+        matte.locked = false;
+        if (replace) {
+            // 保留图层大小导入时，去掉蒙版可能使素材的中心发生变化。
+            var rawPos = raw.transform.position.value;
+            var point = mirror.sourcePointToComp([rawPos[0], rawPos[1]]);
+            for (var j = 0; j < parents.length; j++) point = parents[j].compPointToSource(point);
+            if (pos.numKeys || pos.expressionEnabled || pos.dimensionsSeparated || target.parent || target.threeDLayer)
+                throw Error("已有位置动画或父级，无法自动对齐素材：" + oldName);
+            target.replaceSource(raw.source, false);
+            target.name = oldName;
+            var anchor = target.transform.anchorPoint.value, rawAnchor = raw.transform.anchorPoint.value;
+            pos.setValue([point[0] + anchor[0] - rawAnchor[0], point[1] + anchor[1] - rawAnchor[1]]);
+        }
+        if (old && old.index !== matte.index) {
+            if (old.comment === tag) carrier = old;
+            else if (old.comment.indexOf("AE08 Blend If ") === 0) {
+                var saved = AE_readOriginalMatte(comp, old);
+                if (!saved || saved.layer.index !== matte.index) throw Error("已有颜色带遮罩无法匹配");
+                carrier = old;
+            } else {
+                // 例如文件夹上方的剪贴层已经有 Alpha 遮罩，保留两种覆盖范围。
+                for (var k = 1; k <= comp.numLayers; k++) {
+                    var prior = comp.layer(k);
+                    if (prior.comment !== tag) continue;
+                    var link = AE_readOriginalMatte(comp, prior);
+                    if (link && link.layer.index === old.index && link.type === oldType) carrier = prior;
+                }
+                if (carrier === matte) carrier = AE_combineMattes(comp, matte, old, oldType, tag, created, added);
+            }
+        }
+        if (typeof target.setTrackMatte === "function") target.setTrackMatte(carrier, TrackMatteType.LUMA);
+        else {
+            carrier.moveBefore(target);
+            target.trackMatteType = TrackMatteType.LUMA;
+        }
+        carrier.enabled = false;
+        matte.enabled = false;
+        if (target.trackMatteType !== TrackMatteType.LUMA ||
+            (typeof target.setTrackMatte === "function" && (!target.trackMatteLayer || target.trackMatteLayer.index !== carrier.index)))
+            throw Error("亮度遮罩回读失败：" + oldName);
+        AE_finishStep(target, step);
+        report.push("  ✔ 图层亮度遮罩：" + comp.name + " / " + oldName + " ← " + carrier.name);
+    } catch (err) {
+        if (old) target.setTrackMatte(old, oldType);
+        else if (target.trackMatteLayer) target.removeTrackMatte();
+        if (replace && target.source.id !== original.id) {
+            target.replaceSource(original, false);
+            target.name = oldName;
+            pos.setValue(oldPosition);
+        }
+        for (var a = added.length-1; a >= 0; a--) added[a].remove();
+        for (var c = created.length-1; c >= 0; c--) AE_releaseBlendIfComp(created[c]);
+        throw err;
+    } finally {
+        if (old && old.index !== carrier.index && old.enabled !== wasEnabled) old.enabled = wasEnabled;
+        target.locked = oldLock;
+        matte.locked = maskLock;
+    }
+}
+
 function AE_handleFolderMask(op, report) {
     var tgt = op.target || {};
     var nm = AE_S(tgt.name, "");
@@ -3451,6 +3545,18 @@ function AE_Apply(data, f) {
             }
 
             /* ---------- kind = folderMask：给文件夹层设亮度遮罩 ---------- */
+            if (kind === "layerMask") {
+                try {
+                    AE_applyLayerMask(op, report);
+                    nMatte++;
+                } catch (maskError) {
+                    report.push("  ★ 普通图层蒙版失败：" + op.maskName + " · " + String(maskError) + " 行 " + String(maskError.line));
+                    complete = false;
+                    nSkip++;
+                }
+                continue;
+            }
+
             if (kind === "folderMask") {
                 var fm = null;
                 var m = op.mask || {};
@@ -3764,7 +3870,7 @@ function AE_Apply(data, f) {
     report.push("");
     report.push("===== 汇总 =====");
     report.push("  关副本容器眼睛 " + (nHide ? "成功" : "未成功") +
-                "；复制进目标合成 " + nCopy + " 个；设 alpha 遮罩 " + nMatte + " 个" +
+                "；复制进目标合成 " + nCopy + " 个；设置轨道遮罩 " + nMatte + " 个" +
                 "；还原图层样式 " + nFx + " 个；跳过 " + nSkip + " 个");
     report.push("");
     report.push("===== ⚠ 防崩溃提醒（重要）=====");

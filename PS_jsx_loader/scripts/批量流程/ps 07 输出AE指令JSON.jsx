@@ -380,6 +380,7 @@ var OPTIONS = {
     copyPrefix: "__AE_",
     // 记录文件夹图层样式（完整参数）
     recordFolderFx: true,
+    extractLayerMasks: false,
     // 建差值对比层（验证画面没被改动）
     makeDiffLayer: true,
     diffName: "__对比 07-AE指令前(差值)"
@@ -1255,7 +1256,8 @@ function sweepMyArtifacts(container) {
     function walk(parent) {
         for(var i=parent.layers.length-1;i>=0;i--){
             var l=parent.layers[i], name=l.name, group=isGroup(l);
-            if ((group && /^(?:__AE_结构|__AE_jsonCopies)(?: (?:拷贝|copy)(?: [0-9]+)?)?$/.test(name)) ||
+            if ((!group && /^__AE_图层蒙版_\d+$/.test(name)) ||
+                (group && /^(?:__AE_结构|__AE_jsonCopies)(?: (?:拷贝|copy)(?: [0-9]+)?)?$/.test(name)) ||
                 (!group && l.kind===LayerKind.TEXT && /^__AE_JSON(?: (?:拷贝|copy)(?: [0-9]+)?)?$/.test(name))) {
                 l.remove();removed.push(name);
             } else if(group) walk(l);
@@ -1306,6 +1308,120 @@ function replaceJson(dest, json) {
         if(moved && !File(path).exists && !old.rename(name))throw Error("恢复原 JSON 失败，备份在 "+old.fsName);
         throw err;
     } finally {var leftover=File(path+suffix+".tmp");if(leftover.exists)leftover.remove();}
+}
+
+function vectorMaskRef(id) {
+    var ref = new ActionReference();
+    ref.putEnumerated(sid("path"), sid("path"), sid("vectorMask"));
+    if (id) ref.putIdentifier(sid("layer"), id);
+    return ref;
+}
+function copyVectorMask(id) {
+    var cmd = new ActionDescriptor();
+    var ref = new ActionReference();
+    ref.putClass(sid("path"));
+    cmd.putReference(sid("null"), ref);
+    cmd.putReference(sid("at"), vectorMaskRef());
+    cmd.putReference(sid("using"), vectorMaskRef(id));
+    executeAction(sid("make"), cmd, DialogModes.NO);
+}
+function copyPixelMask(sourceId) {
+    var cmd = new ActionDescriptor(), dst = new ActionReference(), src = new ActionReference();
+    cmd.putClass(cid("Nw  "), cid("Chnl"));
+    dst.putEnumerated(cid("Chnl"), cid("Chnl"), cid("Msk "));
+    cmd.putReference(cid("At  "), dst);
+    src.putEnumerated(cid("Chnl"), cid("Chnl"), cid("Msk "));
+    src.putIdentifier(cid("Lyr "), sourceId);
+    cmd.putReference(cid("Usng"), src);
+    executeAction(cid("Mk  "), cmd, DialogModes.NO);
+}
+function fillMaskPlane(gray) {
+    var plane = MIRROR_ROOT.artLayers.add();
+    DOC.activeLayer = plane;
+    var color = new SolidColor();
+    color.rgb.hexValue = gray;
+    DOC.selection.selectAll();
+    DOC.selection.fill(color);
+    DOC.selection.deselect();
+    return plane;
+}
+function renderLayerMask(job) {
+    fillMaskPlane("000000");
+    var white = fillMaskPlane("FFFFFF");
+    if (job.pixel) copyPixelMask(job.layer.id);
+    if (job.vector) copyVectorMask(job.layer.id);
+    return white.merge();
+}
+
+function bareLayerCopy(layer, pixel, vector) {
+    var raw = layer.duplicate(MIRROR_ROOT, ElementPlacement.INSIDE);
+    DOC.activeLayer = raw;
+    if (raw.allLocked) raw.allLocked = false;
+    if (vector) {
+        var pathCmd = new ActionDescriptor();
+        pathCmd.putReference(sid("null"), vectorMaskRef());
+        executeAction(sid("delete"), pathCmd, DialogModes.NO);
+    }
+    if (pixel) {
+        var cmd = new ActionDescriptor(), ref = new ActionReference();
+        ref.putEnumerated(cid("Chnl"), cid("Chnl"), cid("Msk "));
+        cmd.putReference(cid("null"), ref);
+        cmd.putBoolean(cid("Aply"), false);
+        executeAction(cid("Dlt "), cmd, DialogModes.NO);
+    }
+    raw.visible = false;
+    raw.name = "__AE_无蒙版_" + layer.id;
+    return raw;
+}
+
+// 先记录同级重名序号和剪贴链顶层，再建蒙版，避免遍历时索引发生变化。
+function extractLayerMasks(ops) {
+    var jobs = [];
+    function scan(parent, path) {
+        var counts = {}, chainTop = null;
+        for (var i = 0; i < parent.layers.length; i++) {
+            var layer = parent.layers[i], name = layer.name;
+            if (/^__(AE_|对比)/.test(name)) continue;
+            var key = "#" + name;
+            counts[key] = (counts[key] || 0) + 1;
+            if (!chainTop) chainTop = layer;
+            var top = chainTop;
+            if (!isClipped(layer)) chainTop = null;
+            if (!layer.visible) continue;
+            var parts = path.concat([{name:name, ordinal:counts[key]}]);
+            if (isGroup(layer)) {
+                scan(layer, parts);
+                continue;
+            }
+            var desc = descOf(layer);
+            var pixel = keyTrue(desc, "hasUserMask") && optionalLayerFlag(desc, "userMaskEnabled") !== false;
+            var vector = keyTrue(desc, "hasVectorMask") && desc.getInteger(sid("layerKind")) !== 4 &&
+                         optionalLayerFlag(desc, "vectorMaskEnabled") !== false;
+            if (pixel || vector) jobs.push({layer:layer, top:top, path:parts, pixel:pixel, vector:vector});
+        }
+    }
+    scan(DOC, []);
+    if (PB.win && jobs.length) {
+        PB.total = PB.n + jobs.length;
+        PB.bar.maxvalue = PB.total;
+    }
+    for (var i = 0; i < jobs.length; i++) {
+        if (checkStopFlag() || pbCancelled()) throw Error("已停止提取非文件夹图层蒙版");
+        var job = jobs[i], layer = job.layer;
+        pbStep("提取图层蒙版 " + (i+1) + "/" + jobs.length + "  " + layer.name);
+        var maskName = "__AE_图层蒙版_" + layer.id;
+        var raw = bareLayerCopy(layer, job.pixel, job.vector);
+        var matte = renderLayerMask(job);
+        matte.name = maskName;
+        matte.move(job.top, ElementPlacement.PLACEBEFORE);
+        matte.visible = false;
+        if (matte.grouped || matte.visible || matte.parent.id !== layer.parent.id)
+            throw Error("普通图层蒙版位置异常：" + layer.name);
+        ops.push({kind:"layerMask", path:job.path, id:layer.id, maskName:maskName, sourceName:raw.name});
+    }
+    MIRROR_ROOT.visible = false;
+    R.layerMasks = jobs.length;
+    plog("提取非文件夹图层蒙版 " + jobs.length + " 个");
 }
 
 function doWorkInner() {
@@ -1682,6 +1798,7 @@ function doWorkInner() {
         } catch (eClean) { R.notes.push("收尾清理中转文件夹出错：" + cleanMsg("" + eClean)); }
     }
 
+    if (OPTIONS.extractLayerMasks && !R.failed.length) extractLayerMasks(ops);
     var __final = { ops: ops, scan: scan };
     try { $.global.PSJSX_07_RESULT = __final; } catch (eF) {}
     return __final;
@@ -1732,7 +1849,7 @@ function askDialog() {
     if (typeof Window === "undefined") return true;
     var w = new Window("dialog", "ps 07 输出 AE 指令 JSON —— 选项");
     w.orientation = "column"; w.alignChildren = "left";
-    var g0 = w.add("panel", undefined, "将要做的（只读 + 摆位，不改画面）");
+    var g0 = w.add("panel", undefined, "输出内容");
     g0.orientation = "column"; g0.alignChildren = "left";
     g0.add("statictext", undefined, "· 找出带蒙版的文件夹，记进 JSON（AE 那边设遮罩）");
     g0.add("statictext", undefined, "· 复制文件夹上方的剪贴蒙版图层到【最上方】，取消剪贴 + 关灯");
@@ -1740,6 +1857,8 @@ function askDialog() {
     g0.add("statictext", undefined, "· 输出 <原名>_ae.json 到文档同级（AE 脚本读它执行）");
     var cbFx = w.add("checkbox", undefined, "记录文件夹图层样式（完整参数）");
     cbFx.value = !!OPTIONS.recordFolderFx;
+    var cbMasks = w.add("checkbox", undefined, "提取非文件夹图层蒙版（AE08 设为亮度遮罩）");
+    cbMasks.value = OPTIONS.extractLayerMasks;
     var cbDiff = w.add("checkbox", undefined, "先盖印一层「" + OPTIONS.diffName + "」（差值，用来验证画面没变）");
     cbDiff.value = !!OPTIONS.makeDiffLayer;
     var cbRem = w.add("checkbox", undefined, "记住我的选择");
@@ -1749,6 +1868,7 @@ function askDialog() {
     gB.add("button", undefined, "取消", { name: "cancel" });
     try { placeWindowOnHostScreen(w); } catch (ePL) {}
     if (w.show() !== 1) return false;
+    OPTIONS.extractLayerMasks = cbMasks.value;
     OPTIONS.recordFolderFx = (cbFx.value === true);
     OPTIONS.makeDiffLayer = (cbDiff.value === true);
     OPTIONS.rememberOptions = (cbRem.value === true);
@@ -1764,6 +1884,7 @@ function loadPrefs() {
             var kv = ls[i].split("=");
             if (kv.length < 2) continue;
             var k = kv[0].replace(/^\s+|\s+$/g, ""), v = kv[1].replace(/^\s+|\s+$/g, "");
+            if (k === "extractLayerMasks") OPTIONS.extractLayerMasks = (v === "1");
             if (k === "recordFolderFx") OPTIONS.recordFolderFx = (v === "1");
             if (k === "makeDiffLayer") OPTIONS.makeDiffLayer = (v === "1");
         }
@@ -1774,6 +1895,7 @@ function savePrefs() {
     var f = prefFile(); if (!f) return;
     try {
         f.open("w");
+        f.write("extractLayerMasks=" + (OPTIONS.extractLayerMasks ? "1" : "0") + "\n");
         f.write("recordFolderFx=" + (OPTIONS.recordFolderFx ? "1" : "0") + "\n");
         f.write("makeDiffLayer=" + (OPTIONS.makeDiffLayer ? "1" : "0") + "\n");
         f.close();
@@ -1875,6 +1997,7 @@ try {
                 mirrorCreated: (MIRROR_ROOT ? true : false),
                 summary: {
                     /* ★ foldersWithMask 只算【真的带蒙版】的文件夹 */
+                    layerMasks: R.layerMasks || 0,
                     foldersWithMask: R.foldersWithMask,
                     /* ★ 新增：文件夹总数 / 有图层样式的文件夹数 */
                     foldersTotal: R.foldersTotal,
@@ -1971,6 +2094,7 @@ try {
             var msg = "ps 07 完成（耗时约 " + R.elapsed + " 秒）\n\n" +
                       "· 文件夹 " + R.foldersTotal + " 个（带蒙版 " + R.foldersWithMask + " 个，有样式 " + R.foldersWithStyles + " 个）\n" +
                       "· 文件夹上方的剪贴段 " + res.scan.clipAboveFolder.length + " 段\n" +
+                      (OPTIONS.extractLayerMasks ? "· 提取非文件夹图层蒙版 " + (R.layerMasks || 0) + " 个\n" : "") +
                       "· 复制的剪贴层 " + R.copies + " 个（已取消剪贴 + 关灯）\n" +
                       "· 记录图层样式 " + R.fx + " 个\n" +
                       (R.failed.length ? ("\n⚠ 失败 " + R.failed.length + " 个（见日志）") : "") +

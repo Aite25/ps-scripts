@@ -164,38 +164,127 @@ function main() {
 
     pbOpen("解锁所有图层", countAll(DOC));
 
-    /* ★ clearOldDiff 会删掉旧的对比层链（可能好几层）——
-       原来在 suspendHistory 之外做，每删一层就记一条历史（用户看到"很多删除图层"）。
-       现在先把"清旧对比层"包成一条历史。 */
-    try { if (typeof clearOldDiff === "function") {
-        try { $.global.PSJSX_CLEAN = clearOldDiff; } catch (eG0) {}
-        DOC.suspendHistory("ps01 清掉旧对比层", "PSJSX_CLEAN()");
-    } } catch (eCL) { try { clearOldDiff(); } catch (eCL2) {} }
-    try { hideCompareLayers(); } catch (eHC) {}
-    SNAP = snapshotEyes();
-
-    if (OPTIONS.makeDiffLayer) makeDiff();
-
+    var history = DOC.activeHistoryState;
+    var snapshot = null, autoExpand = false;
+    var failure = null, started = false, finished = false;
+    var previous = $.global.PSJSX_RUN01;
     try {
-        try { $.global.PSJSX_HOOK = doUnlock; } catch (eG) {}
-        DOC.suspendHistory("解锁所有图层", "PSJSX_HOOK()");
-    } catch (eH) {
-        doUnlock();                       // suspendHistory 不行就直接执行
+        var layout = readLayout();
+        autoExpand = layout.count && artboardSettings().options.getBoolean(sid("autoExpandEnabled"));
+        if (autoExpand) setAutoExpand(false);
+        // 画板越界时，直接撤销到原历史状态也会触发自动扩展。
+        if (layout.outside) snapshot = saveCanvasSnapshot();
+        $.global.PSJSX_RUN01 = function () {
+            try {
+                started = true;
+                runProtected(layout);
+                finished = true;
+            } catch (err) { failure = err; }
+        };
+        DOC.suspendHistory("PS01 解锁所有图层并保持画布", "$.global.PSJSX_RUN01()");
+        if (failure) throw failure;
+        if (!finished) throw Error("PS01 未能完成");
+        if (autoExpand) setAutoExpand(true);
+        if (readLayout().signature !== layout.signature)
+            throw Error("画布尺寸或画板位置发生变化");
+    } catch (err) {
+        // 必须在 suspendHistory 结束后回退，才会同时撤销自动扩展与图层修改。
+        app.activeDocument = DOC;
+        try {
+            if (started) DOC.activeHistoryState = snapshot || history;
+        } finally {
+            if (autoExpand) setAutoExpand(true);
+        }
+        if (layout && readLayout().signature !== layout.signature)
+            throw Error("PS01 回退后画板校验失败：" + cleanMsg(err));
+        throw Error("PS01 已回退：" + cleanMsg(err));
+    } finally {
+        $.global.PSJSX_RUN01 = previous;
+        pbClose();
     }
-
-    pbClose();
-
-    /* ★ 收尾校验会写 visible（把眼睛恢复成快照）—— 原来也在 suspendHistory 之外，
-       每写一次就多一条历史。包进它自己的历史步骤里。 */
-    try {
-        try { $.global.PSJSX_VERIFY = function () { RESULT.eyesFixed = verifyEyes(SNAP); }; } catch (eG1) {}
-        DOC.suspendHistory("ps01 收尾校验", "PSJSX_VERIFY()");
-    } catch (eV2) { try { RESULT.eyesFixed = verifyEyes(SNAP); } catch (eV3) {} }
-
+    // 删除当前激活的快照会让 PS 再次扩展画布，故失败回退时保留它。
+    if (snapshot) removeCanvasSnapshot(snapshot.name);
     showResult();
 }
 
-/* 被 suspendHistory 以字符串调用（必须是全局函数） */
+function saveCanvasSnapshot() {
+    var name = "PS01 解锁前 " + new Date().getTime();
+    var desc = new ActionDescriptor(), ref = new ActionReference();
+    ref.putClass(sid("snapshotClass"));
+    desc.putReference(sid("null"), ref);
+    ref = new ActionReference();
+    ref.putProperty(sid("historyState"), sid("currentHistoryState"));
+    desc.putReference(sid("from"), ref);
+    desc.putString(sid("name"), name);
+    executeAction(sid("make"), desc, DialogModes.NO);
+    return DOC.historyStates.getByName(name);
+}
+
+function removeCanvasSnapshot(name) {
+    var desc = new ActionDescriptor(), ref = new ActionReference();
+    ref.putName(sid("snapshotClass"), name);
+    desc.putReference(sid("null"), ref);
+    executeAction(sid("delete"), desc, DialogModes.NO);
+}
+
+function readLayout() {
+    var visibleBoards = [], count = 0, outside = false;
+    var geometry = [DOC.width.as("px"), DOC.height.as("px")];
+    for (var i = 0; i < DOC.layers.length; i++) {
+        var layer = DOC.layers[i];
+        if (!isGroup(layer)) continue;
+        var ref = new ActionReference();
+        ref.putIdentifier(sid("layer"), layer.id);
+        var desc = executeActionGet(ref);
+        if (!desc.hasKey(sid("artboard"))) continue;
+        var rect = desc.getObjectValue(sid("artboard")).getObjectValue(sid("artboardRect"));
+        geometry.push(layer.id, layer.visible, rect.getDouble(sid("left")), rect.getDouble(sid("top")),
+                      rect.getDouble(sid("right")), rect.getDouble(sid("bottom")));
+        if (rect.getDouble(sid("left")) < 0 || rect.getDouble(sid("top")) < 0 ||
+            rect.getDouble(sid("right")) > geometry[0] || rect.getDouble(sid("bottom")) > geometry[1])
+            outside = true;
+        count++;
+        if (layer.visible) visibleBoards.push(layer);
+    }
+    return {signature:geometry.join("|"), boards:visibleBoards, count:count, outside:outside};
+}
+
+function artboardSettings() {
+    var ref = new ActionReference();
+    ref.putProperty(sid("property"), sid("artboards"));
+    ref.putEnumerated(sid("document"), sid("ordinal"), sid("targetEnum"));
+    return {ref:ref, options:executeActionGet(ref).getObjectValue(sid("artboards"))};
+}
+
+function setAutoExpand(enabled) {
+    var settings = artboardSettings();
+    settings.options.putBoolean(sid("autoExpandEnabled"), enabled);
+    var command = new ActionDescriptor();
+    command.putReference(sid("null"), settings.ref);
+    command.putObject(sid("to"), sid("artboards"), settings.options);
+    executeAction(sid("set"), command, DialogModes.NO);
+    if (artboardSettings().options.getBoolean(sid("autoExpandEnabled")) !== enabled)
+        throw Error("无法设置画板自动扩展");
+}
+
+function runProtected(layout) {
+    // 即使不建对比层，解锁画布外的隐藏图层也可能触发 Photoshop 自动扩展。
+    var comparisons = [];
+    clearOldDiff();
+    hideCompareLayers();
+    SNAP = snapshotEyes();
+    if (OPTIONS.makeDiffLayer && !diffSkipped()) comparisons = makeDiff(layout);
+    doUnlock();
+    RESULT.eyesFixed = verifyEyes(SNAP);
+    if (RESULT.eyesFixed.length) throw Error("图层显示状态发生变化：" + RESULT.eyesFixed.slice(0, 5).join(" / "));
+    if (comparisons.length) {
+        for (var i = 0; i < comparisons.length; i++) comparisons[i].visible = true;
+        RESULT.diffBase = readHist();
+        for (var j = 0; j < comparisons.length; j++) comparisons[j].visible = false;
+        RESULT.diffMade = true;
+    }
+}
+
 function doUnlock() {
     RESULT.unlocked = 0;
     RESULT.lockedLeft = 0;
@@ -275,7 +364,7 @@ function verifyEyes(snap) {
 }
 
 /* ------------------------------ 差值对比图层 ------------------------------ */
-/* makeDiff() 的壳 + 实现见文件上方「建立对比图层：打包成历史记录里的一步」那一节 */
+
 
 function clearOldDiff() {
     try {
@@ -339,14 +428,13 @@ function showResult() {
     var msg = "解锁完成：处理了 " + RESULT.unlocked + " 个有锁定属性的图层";
     if (RESULT.lockedLeft > 0) msg += "\n⚠ 还有 " + RESULT.lockedLeft + " 个图层仍显示为锁定";
     if (RESULT.blocked.length > 0) msg += "\n⚠ 有 " + RESULT.blocked.length + " 个图层解锁时报错：" + RESULT.blocked.slice(0, 5).join(" / ");
-    if (RESULT.eyesFixed.length > 0) msg += "\n⚠ 有 " + RESULT.eyesFixed.length + " 个图层的显示状态被改动，已还原：" + RESULT.eyesFixed.slice(0, 5).join(" / ");
-    else msg += "\n✔ 显示状态校验：所有图层与开始前完全一致";
+    msg += "\n✔ 显示状态校验：所有图层与开始前完全一致";
     if (RESULT.diffMade) {
         msg += "\n\n最顶层已建「" + OPTIONS.diffName + "」（差值）";
         if (RESULT.diffBase) {
             msg += (RESULT.diffBase.nonZero === 0)
                 ? "\n差值自检：画面纯黑 → 解锁没有改变任何像素 ✔"
-                : "\n差值自检：非黑 " + RESULT.diffBase.nonZero + " 个，最深 " + RESULT.diffBase.maxIdx + "/255（盖印自身的舍入噪声）";
+                : "\n差值自检：非黑 " + RESULT.diffBase.nonZero + " 个，最深 " + RESULT.diffBase.maxIdx + "/255（请检查差值层）";
         }
     } else if (OPTIONS.makeDiffLayer) {
         msg += "\n\n⚠ 对比图层没建成：" + RESULT.diffWhy;
@@ -410,22 +498,6 @@ function cleanMsg(s) {
     try { return ("" + s).replace(/[\r\n]+/g, " ").substring(0, 160); } catch (e) { return "" + s; }
 }
 
-/* ------------------ 建立对比图层：打包成历史记录里的一步 ------------------
- * 这四步（盖印可见图层 → 改名 → 移到最顶层 → 设差值）原来会在历史记录里留下
- * 三四条步骤，Ctrl+Z 要按好几次。现在整体包进一个 suspendHistory：
- *   历史记录里只出现一条「ps01 建对比层」，一按 Ctrl+Z 就整段撤回。
- * 说明：Photoshop 不允许 suspendHistory 嵌套，所以 makeDiff() 的调用点必须在
- *       主流程那个 suspendHistory 之外 —— 现有代码本来就是这么排的。 */
-function makeDiff() {
-    try {
-        try { $.global.PSJSX_DIFF = makeDiffBody; } catch (eG) {}
-        if (typeof $.global.PSJSX_DIFF !== "function") { makeDiffBody(); return; }
-        DOC.suspendHistory("ps01 建对比层", "$.global.PSJSX_DIFF()");
-    } catch (eH) {
-        makeDiffBody();                     // 不支持就退回原样（拆成几步，不影响功能）
-    }
-}
-
 /* ★ 建对比层之前的判断（比 batchOn() 细一层）
  * --------------------------------------------------------------------------
  *   · 手动单独跑某个步骤（batchOn()=false）            -> 建
@@ -445,40 +517,34 @@ function diffSkipped() {
 }
 
 
-function makeDiffBody() {
-    if (diffSkipped()) return;         // 批处理不建；ps 00_single 会放行
-    var merged = null;
-    var made = null;
-    try {
-        // 合并副本保留整幅合成画面，直接复制到文档开头，避免落入当前图层组。
-        merged = DOC.duplicate("PS01 临时合成", true);
-        try {
-            made = merged.activeLayer.duplicate(DOC, ElementPlacement.PLACEATBEGINNING);
-        } finally {
-            merged.close(SaveOptions.DONOTSAVECHANGES);
-            app.activeDocument = DOC;
-        }
-        var top = DOC.layers[0];
-        // 单画板文档会把覆盖它的像素层自动归入画板，此时验证画板内的首层。
-        if (DOC.layers.length === 1 && isGroup(top)) {
-            var ref = new ActionReference();
-            ref.putIdentifier(sid("layer"), getId(top));
-            var desc = executeActionGet(ref);
-            var key = sid("artboardEnabled");
-            if (desc.hasKey(key) && desc.getBoolean(key)) top = top.layers[0];
-        }
-        if (!made || getId(top) !== getId(made))
-            throw new Error("对比层未出现在文档最顶层");
-        made.name = OPTIONS.diffName;
-        made.blendMode = BlendMode.DIFFERENCE;
-        made.visible = false;
-        RESULT.diffMade = true;
-        RESULT.diffBase = readHist();
-    } catch (e) {
-        if (made) made.remove();
-        RESULT.diffWhy = cleanMsg("" + e);
-        stepMark("FAIL|" + RESULT.diffWhy);
+function makeDiff(layout) {
+    var made = [];
+    if (layout.count && !layout.boards.length) {
+        RESULT.diffWhy = "没有可见画板";
+        return made;
     }
+    var merged = DOC.duplicate("PS01 临时合成", true);
+    try {
+        var targets = layout.count ? layout.boards : [DOC];
+        for (var i = 0; i < targets.length; i++) {
+            var target = targets[i];
+            app.activeDocument = merged;
+            var layer = layout.count && target.layers.length
+                ? merged.activeLayer.duplicate(target.layers[0], ElementPlacement.PLACEBEFORE)
+                : merged.activeLayer.duplicate(target, ElementPlacement.PLACEATBEGINNING);
+            app.activeDocument = DOC;
+            if (!layer || layer.id !== target.layers[0].id)
+                throw Error("对比层未出现在目标最上方：" + target.name);
+            layer.name = OPTIONS.diffName;
+            layer.blendMode = BlendMode.DIFFERENCE;
+            layer.visible = false;
+            made.push(layer);
+        }
+    } finally {
+        merged.close(SaveOptions.DONOTSAVECHANGES);
+        app.activeDocument = DOC;
+    }
+    return made;
 }
 
 /* ------------------------------ 选项记忆 ------------------------------ */
@@ -527,6 +593,7 @@ try {
 try {
     main();
 } catch (eMain) {
+    stepMark("FAIL|" + cleanMsg(eMain));
     try {
         var __ln = ""; try { __ln = eMain.line; } catch (eL) {}
         var __fn = ""; try { __fn = eMain.fileName; } catch (eF) {}
